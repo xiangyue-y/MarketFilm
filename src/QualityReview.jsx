@@ -1,5 +1,6 @@
 import { ChevronRight, CircleAlert } from 'lucide-react';
 import { primaryOutput } from '../protocol/presentation.mjs';
+import QualityTimeline from './QualityTimeline.jsx';
 
 const checks = [
   ['productIdentityScore', 'product_identity', '商品外观', '商品与参考图是否一致', '请保持商品和参考图的颜色、外形及可见细节一致，让商品清楚入镜。'],
@@ -7,6 +8,8 @@ const checks = [
   ['motionClarityScore', 'motion_clarity', '动作结果', '能否看清动作的过程和结果', '请让动作的过程和结果清楚可见，给观众时间看清。'],
   ['artifactScore', 'artifact', '画面瑕疵', '是否出现重影、变形或乱码', '请保持画面清晰连贯，避免证据帧中出现的画面瑕疵。'],
 ];
+
+const categories = Object.fromEntries(checks.map(([, category, label]) => [category, label]));
 
 const endingLabels = { intact: '商品清楚可辨', partial: '商品被大面积遮挡或裁切', absent: '商品出画', deformed: '商品明显变形', unclear: '无法确认商品状态' };
 
@@ -65,7 +68,7 @@ function reviewOutcome(review) {
   return '模型未确认这轮达到通过条件，请结合画面检查。';
 }
 
-export function QualityDetails({ job, attempt, onFrame, onRevise }) {
+export function QualityDetails({ job, attempt, onFrame, onSeek, onRevise, currentTime }) {
   const review = attempt.review;
   const shot = job.storyboard?.shots?.find((item) => item.id === attempt.shotId);
   const selected = job.selectedShots?.find((item) => item.shotId === attempt.shotId);
@@ -75,6 +78,11 @@ export function QualityDetails({ job, attempt, onFrame, onRevise }) {
   const ending = review?.endingCheck;
   const issues = review?.issues || [];
   const result = job.mode === 'baseline' ? '未启用质检' : shotResult(review);
+
+  function reviseIssue(issue) {
+    const check = checks.find(([, category]) => category === issue.category);
+    onRevise(shot.id, `${check?.[4] || '请解决以下画面问题。'} ${issue.evidence}`.slice(0, 300));
+  }
 
   function openEvidence(seconds) {
     const closest = frames.reduce((best, frame) => Math.abs(frame.time - seconds) < Math.abs(best.time - seconds) ? frame : best);
@@ -86,6 +94,9 @@ export function QualityDetails({ job, attempt, onFrame, onRevise }) {
       <h3>{shot?.label || '镜头'} · 第 {attempt.shotAttempt || attempt.number} 轮</h3>
       <strong data-result={result}>{result}</strong>
     </div>
+    {attempt.videoUrl && <QualityTimeline key={`${job.id}-${attempt.number}`} jobId={job.id} attemptNumber={attempt.number}
+      issues={issues} categories={categories} currentTime={currentTime} onSeek={(seconds) => onSeek(seconds, attempt)}
+      onRevise={canRevise ? reviseIssue : undefined} />}
     {review?.status !== 'completed' ? <p>{job.mode === 'baseline' ? '可播放镜头原片检查画面。' : '这轮没有完整的质检结果，可播放原片检查。'}</p> : <>
       <p>{reviewOutcome(review)} {adopted ? '已用于成片。' : selected ? '成片采用了同镜头的另一轮。' : ''}</p>
       {selected?.decision && <p>{selected.decision}</p>}
@@ -102,7 +113,7 @@ export function QualityDetails({ job, attempt, onFrame, onRevise }) {
             <p>{issue.evidence}</p>
             <div className="journey-actions">
               <button type="button" className="text-button" disabled={!frames.length || !Number.isFinite(seconds)} onClick={() => openEvidence(seconds)}>查看问题画面<ChevronRight size={15} /></button>
-              {canRevise && <button type="button" className="button button-secondary" onClick={() => onRevise(shot.id, `${check?.[4] || '请解决以下画面问题。'} ${issue.evidence}`.slice(0, 300))}>按此问题重拍</button>}
+              {canRevise && <button type="button" className="button button-secondary" onClick={() => reviseIssue(issue)}>按此问题重拍</button>}
             </div>
           </article>;
         })}

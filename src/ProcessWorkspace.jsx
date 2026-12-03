@@ -289,19 +289,30 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
   }
 
   function changeMediaMode(nextMode, attempt = selectedAttempt, baseTime = currentTime) {
-    const nextUrl = nextMode === 'final' ? activeFinalUrl : attempt?.videoUrl;
     const { start, scale } = shotTiming(job, attempt);
     let target = baseTime;
     if (nextMode === 'final' && !showingFinal) target = start + baseTime * scale;
     if (nextMode === 'raw' && showingFinal) target = Math.max(0, (baseTime - start) / scale);
+    showMedia(nextMode, attempt, target);
+  }
+
+  function showMedia(nextMode, attempt, target) {
+    const nextUrl = nextMode === 'final' ? activeFinalUrl : attempt?.videoUrl;
     pendingSeek.current = nextUrl ? target : null;
-    if (nextUrl !== mediaUrl) setCurrentTime(nextUrl ? target : 0);
+    setCurrentTime(nextUrl ? target : 0);
     setAttemptNumber(nextMode === 'final' ? null : attempt?.number);
     setMediaMode(nextMode);
     if (nextUrl === mediaUrl) {
       applyPendingSeek();
       window.requestAnimationFrame(applyPendingSeek);
     }
+  }
+
+  function inspectOriginal(seconds, attempt) {
+    player.current?.pause();
+    setSelectedStage('review');
+    showMedia('raw', attempt, seconds);
+    window.requestAnimationFrame(() => preview.current?.scrollIntoView({ block: 'nearest' }));
   }
 
   function openAttempt(attempt) {
@@ -385,7 +396,8 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
       </div>
       {showProgress && <progress className={`process-progress ${job.status}`} aria-label="任务总进度" max="100" value={progress} />}
       {job && <QualityOverview job={job} selectedAttempt={selectedAttempt} onSelect={openReview} />}
-      {selectedAttempt && selectedStage === 'review' && <QualityDetails job={job} attempt={selectedAttempt} onFrame={selectReviewFrame} onRevise={onRevise} />}
+      {selectedAttempt && selectedStage === 'review' && <QualityDetails job={job} attempt={selectedAttempt} onFrame={selectReviewFrame} onSeek={inspectOriginal} onRevise={onRevise}
+        currentTime={showingFinal ? undefined : currentTime} />}
       <div className="workflow-list">{workflowSteps.map((step, index) => {
         const state = getWorkflowStepState(job, step.key);
         return <div className="workflow-node" key={step.key}>

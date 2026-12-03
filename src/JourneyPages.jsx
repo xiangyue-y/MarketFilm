@@ -124,7 +124,7 @@ export function ResultPage({ job, voiceVersion, busy, resumeAt, onNavigate, onSo
         : <a className="button button-primary" href={output.videoUrl} download={output.fileName || '广告成片.mp4'}><ArrowDownToLine size={17} />下载当前成片</a>}
       <div className="journey-task-list">
         {job.mode !== 'baseline' && clipToReview && <TaskLink icon={ScanEye}
-          title={job.needsReview ? '检查需要复核的画面' : '查看画面质检'} text="看哪些镜头通过，以及怎样处理问题"
+          title={job.needsReview ? '检查需要复核的画面' : '查看画面质检'} text="对照原片、诊断曲线和重拍建议"
           onClick={() => onNavigate('process', clipToReview.shotId)} />}
         {revision && <TaskLink icon={GitCompareArrows} title="对比修改前后" text="查看这一镜的原片和新版" onClick={() => onNavigate('compare-shot')} />}
         {!!job.selectedShots?.length && <TaskLink icon={Clapperboard} title="成片包装" text="配乐、品牌片尾与原版对照" onClick={() => onNavigate('finish')} />}

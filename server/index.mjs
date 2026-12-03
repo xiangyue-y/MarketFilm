@@ -1,5 +1,6 @@
 import { dissolveTimeline } from './edit-transitions.mjs';
 import { mountFinishRoutes } from './finish-routes.mjs';
+import { mountDiagnosticsRoutes } from './diagnostics-routes.mjs';
 import crypto from 'node:crypto';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -1334,6 +1335,10 @@ app.get('/api/jobs/:id', (request, response) => {
 });
 
 mountFinishRoutes(app, { jobs, mediaRoot, runningExports, composeAd, updateJob, publicJob });
+mountDiagnosticsRoutes(app, {
+  jobs, mediaRoot, storageRoot, assets, askPlanner, plannerModel: planner.modelId,
+  modelPath: path.resolve(appRoot, process.env.DIAGNOSTICS_MODEL || '.models/dinov2-small/model.onnx'),
+});
 
 app.post('/api/jobs/:id/recompose', async (request, response) => {
   const job = jobs.get(request.params.id);
