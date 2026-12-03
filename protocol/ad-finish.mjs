@@ -1,3 +1,5 @@
+import { outputFormats } from './presentation.mjs';
+
 export const soundtrackOptions = {
   auto: '按广告风格匹配',
   piano: '柔和钢琴',
@@ -15,6 +17,10 @@ export const endCardPlacements = { center: '居中', left: '左侧', right: '右
 export function finishVersionKey(voiceVersionId, soundtrack, placement, { transition, soundBridge, captionMotion } = {}) {
   return [voiceVersionId || 'original', soundtrack, placement !== 'center' && placement,
     transition === 'dissolve' && 'dissolve', soundBridge && 'sound-bridge', captionMotion && 'caption-motion'].filter(Boolean).join('-');
+}
+
+export function finishOutputKey(configurationKey, format, sourceFormat) {
+  return format === sourceFormat ? configurationKey : `${configurationKey}-${outputFormats[format].key}`;
 }
 
 export const transitionOptions = { cut: '直接切换', dissolve: '轻叠化' };

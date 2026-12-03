@@ -148,10 +148,12 @@ function StartGuidePreview({ attempt }) {
   </details>;
 }
 
-function AttemptGallery({ job, selected, onSelect }) {
+function AttemptGallery({ job, selected, onSelect, onAdopt, voiceVersionId }) {
   const attempts = job.attempts || [];
   const [shot, setShot] = useState(selected?.shotId || attempts[0]?.shotId);
   const [compare, setCompare] = useState(false);
+  const [adopting, setAdopting] = useState(false);
+  const [error, setError] = useState('');
   const groups = [...new Map(attempts.map((attempt) => [attempt.shotId, attempt.shotLabel || `镜头 ${attempt.shotOrder || 1}`])).entries()];
   const currentShot = groups.some(([id]) => id === shot) ? shot : groups[0]?.[0];
   const takes = attempts.filter((attempt) => attempt.shotId === currentShot);
@@ -159,15 +161,33 @@ function AttemptGallery({ job, selected, onSelect }) {
   const viewed = takes.find((take) => take.number === selected?.number);
   const comparable = adopted?.videoUrl && viewed?.videoUrl && adopted.attemptNumber !== viewed.number;
 
+  async function adopt() {
+    setAdopting(true);
+    setError('');
+    try {
+      const response = await fetch(`/api/jobs/${job.id}/select-take`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ shotId: viewed.shotId, attemptNumber: viewed.number, voiceVersionId }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || '重新合成失败。');
+      onAdopt(result.job);
+    } catch (error) {
+      setError(error.message);
+    } finally {
+      setAdopting(false);
+    }
+  }
+
   return <section className="attempt-gallery" aria-label="镜头版本">
     {groups.length > 1 && <div className="attempt-gallery-shots" role="group" aria-label="选择镜头">
-      {groups.map(([id, label]) => <button type="button" className="button button-secondary" key={id} aria-pressed={id === currentShot}
+      {groups.map(([id, label]) => <button type="button" className="button button-secondary" key={id} aria-pressed={id === currentShot} disabled={adopting}
         onClick={() => { setShot(id); setCompare(false); }}>{label}</button>)}
     </div>}
     <div className="attempt-gallery-takes" role="group" aria-label="选择镜头版本">
       {takes.map((take) => {
         const thumb = take.review?.frames?.[0]?.url;
-        return <button type="button" className="attempt-gallery-take" key={take.number} disabled={!take.videoUrl}
+        return <button type="button" className="attempt-gallery-take" key={take.number} disabled={!take.videoUrl || adopting}
           aria-pressed={take.number === viewed?.number} onClick={() => { onSelect(take); setCompare(false); }}>
           {thumb ? <img src={thumb} alt="" loading="lazy" /> : <span className="attempt-gallery-placeholder"><Film size={20} /></span>}
           <strong>{`第 ${take.shotAttempt || take.number} 轮`}</strong>
@@ -176,15 +196,20 @@ function AttemptGallery({ job, selected, onSelect }) {
         </button>;
       })}
     </div>
-    {comparable && <button type="button" className="text-button" aria-expanded={compare}
-      onClick={() => setCompare((value) => !value)}>{compare ? '收起局部对照' : '对照成片用镜头'}</button>}
+    {comparable && <div className="journey-actions">
+      <button type="button" className="text-button" aria-expanded={compare}
+        onClick={() => setCompare((value) => !value)}>{compare ? '收起局部对照' : '对照成片用镜头'}</button>
+      {job.status === 'completed' && primaryOutput(job) && onAdopt && <button type="button" className="button button-secondary"
+        onClick={adopt} disabled={adopting}>{adopting ? '正在重新合成…' : '采用此轮并合成新版'}</button>}
+    </div>}
+    {error && <p className="warning-copy" role="alert">{error}</p>}
     {comparable && compare && <SynchronizedComparison key={viewed.videoUrl}
       before={{ videoUrl: adopted.videoUrl, ...job.profile }} after={{ videoUrl: viewed.videoUrl, ...job.profile }}
       beforeLabel="成片用镜头" afterLabel={`第 ${viewed.shotAttempt || viewed.number} 轮`} />}
   </section>;
 }
 
-export default function ProcessWorkspace({ job, initialShotId, onRevise }) {
+export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeAdopted, voiceVersionId }) {
   const player = useRef(null);
   const preview = useRef(null);
   const pendingSeek = useRef(null);
@@ -335,7 +360,7 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise }) {
           <span className="output-playhead" style={{ left: `${Math.min(100, Math.max(0, currentTime / Math.max(timelineDuration, 1) * 100))}%` }} />
         </div>
       </>}
-      {!!job?.attempts?.length && <AttemptGallery job={job} selected={showingFinal ? null : selectedAttempt} onSelect={openAttempt} />}
+      {!!job?.attempts?.length && <AttemptGallery job={job} selected={showingFinal ? null : selectedAttempt} onSelect={openAttempt} onAdopt={onTakeAdopted} voiceVersionId={voiceVersionId} />}
       {frames.length > 0 && <div className="qc-strip">
         <div className="qc-strip-heading"><strong><ScanEye size={15} /> 第 {selectedAttempt.shotAttempt || selectedAttempt.number} 轮质检抽帧</strong><span>{reviewModel}</span></div>
         <div className="qc-frame-list">{frames.map((frame) => {

@@ -1,4 +1,4 @@
-import { applyCaptionEdits, endCardPlacements, finishVersionKey, resolveSoundtrack, sceneSoundCutPoints, soundtrackOptions, transitionOptions } from '../protocol/ad-finish.mjs';
+import { applyCaptionEdits, endCardPlacements, finishOutputKey, finishVersionKey, resolveSoundtrack, sceneSoundCutPoints, soundtrackOptions, transitionOptions } from '../protocol/ad-finish.mjs';
 import { useState } from 'react';
 import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Check, ChevronRight, CircleAlert, Clapperboard, GitCompareArrows, LoaderCircle, RefreshCw, ScanEye, X } from 'lucide-react';
 import FinishTimeline from './FinishTimeline.jsx';
@@ -76,6 +76,7 @@ function GenerationShots({ job, onInspect }) {
 export function ResultPage({ job, voiceVersion, busy, resumeAt, onNavigate, onSource, onVoiceChange }) {
   const output = voiceVersion?.outputs?.[primaryFormat(job)] || primaryOutput(job);
   const revision = job.userRevision;
+  const selection = job.shotSelection;
   const pendingAdoption = revision?.adoption === 'candidate';
   const narration = voiceVersion || job.narration;
   const silentShots = narration?.cues?.filter((cue) => cue.spoken === false) || [];
@@ -107,11 +108,12 @@ export function ResultPage({ job, voiceVersion, busy, resumeAt, onNavigate, onSo
       onRevise={(shotId, time) => onNavigate('revise', shotId, time)} />
     <section className="journey-card journey-result-info">
       <div>
-        <span className="panel-kicker">{pendingAdoption ? '重拍候选' : revision ? '镜头修改版' : voiceVersion ? '新版配音' : creativeLabel || '成片已完成'}</span>
+        <span className="panel-kicker">{pendingAdoption ? '重拍候选' : revision ? '镜头修改版' : selection ? '换用镜头版' : voiceVersion ? '新版配音' : creativeLabel || '成片已完成'}</span>
         <h1 tabIndex={-1}>{job.product.name}</h1>
         <p>{job.duration} 秒 · {outputFormats[primaryFormat(job)].label}{output.width && output.height && ` · ${output.width} × ${output.height}`}</p>
       </div>
       {revision && <p className="journey-note">{pendingAdoption ? `「${revision.shotLabel}」已重拍，等待确认。` : `已采用「${revision.shotLabel}」的新镜头。`}</p>}
+      {selection && <p className="journey-note">「{selection.shotLabel}」采用第 {selection.shotAttempt} 轮。 <button type="button" className="text-button" onClick={onSource}>查看来源成片</button></p>}
       {missingShot && <div className="journey-note" role="status">
         <strong>{missingLabels?.join('、')}只有字幕</strong>
         {restoredVoice ? <button className="text-button" type="button" onClick={() => onVoiceChange(restoredVoice.id)}>切换到完整配音版</button>
@@ -254,9 +256,10 @@ export function NarrationPage({ job, voiceVersion, status, onSaved, initialShotI
   </main>;
 }
 
-export function FinishPage({ job, voiceVersion, onUpdate }) {
-  const format = primaryFormat(job);
-  const original = voiceVersion?.outputs?.[format] || primaryOutput(job);
+export function FinishPage({ job, voiceVersion, onUpdate, initialFormat }) {
+  const sourceFormat = primaryFormat(job);
+  const original = voiceVersion?.outputs?.[sourceFormat] || primaryOutput(job);
+  const [format, setFormat] = useState(initialFormat || sourceFormat);
   const [music, setMusic] = useState('auto');
   const [placement, setPlacement] = useState('center');
   const [transition, setTransition] = useState('cut');
@@ -277,15 +280,19 @@ export function FinishPage({ job, voiceVersion, onUpdate }) {
     return original.start === start && original.end === end && original.text === text.trim()
       ? [] : [{ shotId, start, end, text: text.trim().replace(/\s+/gu, ' ') }];
   }).sort((left, right) => left.start - right.start);
-  const versions = Object.entries(job.finishedOutputs || {}).filter(([, version]) =>
-    version.captionEdits?.length && (version.voiceVersionId || null) === (voiceVersion?.id || null));
-  const rendered = edits.length ? versions.find(([, version]) =>
-    version.settingsKey === baseKey && version.captionEdits.length === edits.length &&
+  const savedOutputs = job.finishedOutputs || {};
+  const voiceKey = voiceVersion?.id || 'original';
+  const versions = [...new Map(Object.entries(savedOutputs)
+    .filter(([key]) => key.startsWith(voiceKey + '-'))
+    .map(([key, output]) => [output.configurationKey || key, output])).entries()];
+  const savedVersion = edits.length ? versions.find(([, version]) =>
+    version.settingsKey === baseKey && version.captionEdits?.length === edits.length &&
     version.captionEdits.every((saved, index) => {
       const { shotId, text, start, end } = edits[index];
       return saved.shotId === shotId && saved.text === text && saved.start === start && saved.end === end;
-    })) : null;
-  const output = edits.length ? rendered?.[1] : job.finishedOutputs?.[baseKey];
+    })) : versions.find(([key]) => key === baseKey);
+  const configurationKey = edits.length ? savedVersion?.[0] : baseKey;
+  const output = configurationKey && savedOutputs[finishOutputKey(configurationKey, format, sourceFormat)];
   const invalidCaption = edits.some(({ text }) => !/[\p{L}\p{N}]/u.test(text));
   const thumbs = Object.fromEntries((job.selectedShots || []).map((shot) => [shot.shotId,
     job.attempts?.find((attempt) => attempt.number === shot.attemptNumber)?.review?.frames?.[0]?.url]));
@@ -297,15 +304,15 @@ export function FinishPage({ job, voiceVersion, onUpdate }) {
   ] : [];
 
   function loadVersion(key) {
-    const version = job.finishedOutputs?.[key];
+    const version = versions.find(([id]) => id === key)?.[1];
     setError('');
     setCaptionEdits(Object.fromEntries((version?.captionEdits || []).map((edit) => [edit.shotId, edit])));
     if (!version) return;
     setMusic(version.soundtrack);
-    setPlacement(version.placement);
-    setTransition(version.transition);
+    setPlacement(version.placement || 'center');
+    setTransition(version.transition || 'cut');
     setSoundBridge(Boolean(version.audioCuts?.length));
-    setCaptionMotion(version.captionMotion);
+    setCaptionMotion(Boolean(version.captionMotion));
   }
 
   async function render() {
@@ -315,7 +322,7 @@ export function FinishPage({ job, voiceVersion, onUpdate }) {
       const response = await fetch(`/api/jobs/${job.id}/finish`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ music, placement, ...effects, captionEdits: edits, voiceVersionId: voiceVersion?.id }),
+        body: JSON.stringify({ music, placement, format, ...effects, captionEdits: edits, voiceVersionId: voiceVersion?.id }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || '成片包装失败。');
@@ -351,14 +358,26 @@ export function FinishPage({ job, voiceVersion, onUpdate }) {
             }} />} />
       </section>
       <section className="journey-card finish-controls">
+        <label className="field-label">导出画幅<select value={format} disabled={pending}
+          onChange={(event) => { setFormat(event.target.value); setError(''); }}>
+          {Object.entries(outputFormats).map(([id, { label }]) => <option key={id} value={id}>{label}</option>)}
+        </select></label>
+        {!!versions.length && <label className="field-label">包装方案
+          <select value={savedVersion?.[0] || ''} onChange={(event) => loadVersion(event.target.value)} disabled={pending}>
+            <option value="">当前设置</option>
+            {versions.map(([key, version], index) => <option key={key} value={key}>
+              {index + 1}. {version.captionEdits?.[0]?.text || soundtrackOptions[version.soundtrack]} · {endCardPlacements[version.placement || 'center']}
+            </option>)}
+          </select>
+        </label>}
         <label className="field-label">背景音乐<select value={music} disabled={pending} onChange={(event) => { setMusic(event.target.value); setError(''); }}>
           {Object.entries(soundtrackOptions).map(([id, label]) => <option value={id} key={id}>{id === 'auto' ? `自动匹配 · ${soundtrackOptions[resolveSoundtrack(id, job.product.tone)]}` : label}</option>)}
         </select></label>
         {track !== 'none' && <audio key={track} src={`/soundtracks/${track}.mp3`} aria-label="试听背景音乐" controls preload="none" />}
-        {format === '16:9' && <label className="field-label">片尾文字位置<select value={placement} disabled={pending}
+        <label className="field-label">片尾文字位置<select value={placement} disabled={pending}
           onChange={(event) => { setPlacement(event.target.value); setError(''); }}>
           {Object.entries(endCardPlacements).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-        </select></label>}
+        </select></label>
         <div className="finish-effects">
           <label className="field-label">镜头转场<select value={transition} disabled={pending}
             onChange={(event) => { setTransition(event.target.value); setError(''); }}>
@@ -375,17 +394,11 @@ export function FinishPage({ job, voiceVersion, onUpdate }) {
             <span>动态字幕<small>{cues.length ? '跟随旁白时间淡入淡出' : '需要已对齐的字幕'}</small></span>
           </label>
         </div>
-        {!!versions.length && <label className="field-label">字幕编辑版本
-          <select value={rendered?.[0] || ''} onChange={(event) => loadVersion(event.target.value)} disabled={pending}>
-            <option value="">{edits.length ? '当前编辑' : '原始字幕'}</option>
-            {versions.map(([key, version]) => <option key={key} value={key}>{version.captionEdits[0].text} · {version.captionEdits[0].start} 秒</option>)}
-          </select>
-        </label>}
         {edits.length > 0 && !output && <p role="status">{invalidCaption ? '请填写字幕文字。' : '字幕已修整。生成包装版后可预览和下载。'}</p>}
         {error && <p role="alert" className="warning-copy">{error}</p>}
         {output ? <a className="button button-primary" href={output.videoUrl} download={output.fileName}><ArrowDownToLine size={17} />下载包装版</a>
           : <button className="button button-primary" type="button" onClick={render} disabled={pending || invalidCaption}>
-            {pending ? <LoaderCircle size={16} className="spin" /> : <Clapperboard size={16} />}{pending ? '正在合成包装版…' : '生成包装版'}
+            {pending ? <LoaderCircle size={16} className="spin" /> : <Clapperboard size={16} />}{pending ? '正在合成包装版…' : `生成 ${format} 包装版`}
           </button>}
         {output?.subtitleFileUrl && <a className="text-button" href={output.subtitleFileUrl} download>下载字幕文件</a>}
       </section>
@@ -393,7 +406,7 @@ export function FinishPage({ job, voiceVersion, onUpdate }) {
   </main>;
 }
 
-export function ExportPage({ job, voiceVersion, onVoiceChange, onUpdate }) {
+export function ExportPage({ job, voiceVersion, onVoiceChange, onUpdate, onFinish }) {
   const sourceFormat = primaryFormat(job);
   const [format, setFormat] = useState(sourceFormat);
   const [style, setStyle] = useState('original');
@@ -419,6 +432,8 @@ export function ExportPage({ job, voiceVersion, onVoiceChange, onUpdate }) {
     <label className="field-label">画幅比例<select value={format} disabled={pending} onChange={(event) => { setFormat(event.target.value); setError(''); }}>{Object.entries(outputFormats).map(([ratio, { label }]) => <option key={ratio} value={ratio} disabled={!originals[sourceFormat] && ratio !== sourceFormat}>{label}</option>)}</select></label>
     {canSoften && <label className="field-label">成片背景<select value={style} disabled={pending} onChange={(event) => { setStyle(event.target.value); setError(''); }}><option value="original">保持原版</option><option value="soft-matte">柔化补边</option></select></label>}
     {error && <p className="warning-copy" role="alert">{error}</p>}
-    <div className="journey-actions">{output ? <a className="button button-primary" href={output.videoUrl} download={output.fileName}><ArrowDownToLine size={17} />下载 {format}</a> : <button className="button button-primary" type="button" onClick={render} disabled={pending}>{pending ? <LoaderCircle className="spin" size={17} /> : <RefreshCw size={17} />}{pending ? '正在合成…' : `合成 ${format}`}</button>}</div>
+    <div className="journey-actions">{output ? <a className="button button-primary" href={output.videoUrl} download={output.fileName}><ArrowDownToLine size={17} />下载 {format}</a> : <button className="button button-primary" type="button" onClick={render} disabled={pending}>{pending ? <LoaderCircle className="spin" size={17} /> : <RefreshCw size={17} />}{pending ? '正在合成…' : `合成 ${format}`}</button>}{originals[sourceFormat] && <button className="button button-secondary" type="button" disabled={pending} onClick={() => onFinish(format)}>
+      <Clapperboard size={17} />用包装方案导出
+    </button>}</div>
   </main>;
 }

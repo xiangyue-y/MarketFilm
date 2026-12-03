@@ -55,6 +55,7 @@ function App() {
   const [runFrom, setRunFrom] = useState(null);
   const [focusedShot, setFocusedShot] = useState(null);
   const [revisionFeedback, setRevisionFeedback] = useState('');
+  const [finishFormat, setFinishFormat] = useState(null);
   const [resultTime, setResultTime] = useState(0);
   const menu = useRef(null);
   const shell = useRef(null);
@@ -390,6 +391,7 @@ function App() {
   }
 
   function navigate(page, shotId = null, time, feedback = '') {
+    if (page === 'finish') setFinishFormat(null);
     menu.current?.removeAttribute('open');
     setNotice('');
     setFocusedShot(shotId);
@@ -419,13 +421,14 @@ function App() {
   }
 
   async function openSource() {
-    const id = job?.userRevision?.sourceJobId;
+    const revision = job?.userRevision || job?.shotSelection;
+    const id = revision?.sourceJobId;
     try {
       const response = await fetch(`/api/jobs/${id}`);
       if (!response.ok) throw new Error('原版成片暂时无法打开。');
       const { job: source } = await response.json();
       openRun(source, runFrom);
-      const voice = source.narrationVersions?.find((item) => item.outputs?.[primaryFormat(source)]?.videoUrl === job.userRevision.sourceOutput.videoUrl);
+      const voice = source.narrationVersions?.find((item) => item.outputs?.[primaryFormat(source)]?.videoUrl === revision.sourceOutput?.videoUrl);
       setVoiceVersionId(voice?.id || '');
     } catch (error) { setNotice(error.message); }
   }
@@ -642,9 +645,11 @@ function App() {
       {workspaceTab === 'compare-shot' && job?.userRevision && <ShotComparisonPage job={job} onSource={openSource} onInspect={(shotId) => navigate('process', shotId)}
         onApply={(next) => { updateActiveJob(next); navigate('result'); }} />}
       {workspaceTab === 'narration' && job && <NarrationPage job={job} voiceVersion={voiceVersion} initialShotId={focusedShot} status={serverStatus?.narration} onSaved={(next, version) => { updateActiveJob(next); setVoiceVersionId(version.id); navigate('result'); }} />}
-      {workspaceTab === 'finish' && job && <FinishPage key={job.id} job={job} voiceVersion={voiceVersion} onUpdate={updateActiveJob} />}
-      {workspaceTab === 'export' && job && <ExportPage key={job.id} job={job} voiceVersion={voiceVersion} onVoiceChange={setVoiceVersionId} onUpdate={updateActiveJob} />}
-      {workspaceTab === 'process' && job && <ProcessWorkspace key={job.id} job={job} initialShotId={focusedShot}
+      {workspaceTab === 'finish' && job && <FinishPage key={job.id} job={job} voiceVersion={voiceVersion} onUpdate={updateActiveJob} initialFormat={finishFormat} />}
+      {workspaceTab === 'export' && job && <ExportPage key={job.id} job={job} voiceVersion={voiceVersion} onVoiceChange={setVoiceVersionId}
+        onUpdate={updateActiveJob} onFinish={(format) => { navigate('finish'); setFinishFormat(format); }} />}
+      {workspaceTab === 'process' && job && <ProcessWorkspace key={job.id} job={job} initialShotId={focusedShot} voiceVersionId={voiceVersion?.id}
+        onTakeAdopted={(next) => { openRun(next, runFrom); void getHistory(); }}
         onRevise={(shotId, feedback) => navigate('revise', shotId, undefined, feedback)} />}
       <BatchWorkspace active={workspaceTab === 'batch'} ready={serverStatus?.service?.status === 'ready'} plannerReady={plannerReady} onOpenRun={openRun} onAssetSaved={(asset) => setLibraryAssets((current) => [asset, ...current.filter((item) => item.id !== asset.id)])} />
       {workspaceTab === 'experiments' && <ExperimentWorkspace preferredKey={job?.experimentKey} onOpenRun={openRun}

@@ -1,5 +1,5 @@
 import { dissolveTimeline } from './edit-transitions.mjs';
-import { applyCaptionEdits, endCardPlacements, finishVersionKey, minimumCaptionSeconds, resolveSoundtrack, sceneSoundCutPoints, soundtrackOptions, transitionOptions } from '../protocol/ad-finish.mjs';
+import { mountFinishRoutes } from './finish-routes.mjs';
 import crypto from 'node:crypto';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -78,7 +78,7 @@ for (const name of await fs.readdir(jobsRoot)) {
   } catch (error) { console.error(`读取历史任务失败：${name}`, error.message); }
 }
 for (const job of jobs.values()) {
-  if (job.userRevision || job.experimentKey || !job.storyboard || !job.referencePath || !job.seed) continue;
+  if (job.userRevision || job.shotSelection || job.experimentKey || !job.storyboard || !job.referencePath || !job.seed) continue;
   job.experimentKey = await buildExperimentKey(job).catch(() => null);
 }
 const pendingJobs = [];
@@ -422,13 +422,16 @@ async function createBrandEndCard(product, shot, format, outputPath, placement) 
   const benefit = safeText(product.benefit, 90);
   const action = safeText(shot.copy, 90);
   const fit = (text, size, area) => Math.max(1, Math.min(unit * size, width * area / Math.max(1, [...text].length)));
-  const center = width * ({ left: 0.24, center: 0.5, right: 0.76 })[placement];
-  const area = placement === 'center' ? 0.81 : 0.39;
-  const nameSize = fit(name, 0.08, area);
+  const wide = format.key === '16x9';
+  const portrait = format.key === '9x16';
+  const offset = wide ? 0.26 : 0.14;
+  const center = width * ({ left: 0.5 - offset, center: 0.5, right: 0.5 + offset })[placement];
+  const area = placement === 'center' ? 0.81 : wide ? 0.39 : 0.62;
+  const nameSize = fit(name, wide ? 0.08 : 0.063, area);
   const actionSize = fit(action, 0.038, area * 0.79);
   const benefitSize = fit(benefit, 0.035, area);
-  const actionY = height - unit * 0.114;
-  const nameY = actionY - unit * 0.152;
+  const actionY = portrait ? height * 0.865 : height - unit * (wide ? 0.114 : 0.067);
+  const nameY = actionY - unit * (wide ? 0.152 : 0.124);
   const buttonWidth = Math.min(width * area, Math.max(unit * 0.24, actionSize * [...action].length + unit * 0.112));
   const buttonHeight = unit * 0.082;
   const svg = Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
@@ -675,10 +678,18 @@ async function composeAd(job, selectedAttempts, imagePath, finalPath, format, pr
           const retime = `settb=AVTB,setpts=${scaleTime}*(PTS-STARTPTS),`;
           const source = crop || job.profile;
           const ratioDifference = Math.abs(Math.log((source.width / source.height) / (width / height)));
-          const framing = ratioDifference < 0.04
-            ? `scale=${width}:${height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop=${width}:${height}`
-            : `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x141a17`;
-          filters.push(`[${videoInput}:v]${cropFilter}${retime}${framing},setsar=1,fps=24,trim=duration=${segment.duration},setpts=PTS-STARTPTS[${label}base]`);
+          const fill = `scale=${width}:${height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop=${width}:${height}`;
+          const fit = `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2`;
+          const timing = `setsar=1,fps=24,trim=duration=${segment.duration},setpts=PTS-STARTPTS[${label}base]`;
+          if (finish && ratioDifference >= 0.04) {
+            filters.push(`[${videoInput}:v]${cropFilter}${retime}split=2[${label}bgsrc][${label}fgsrc]`);
+            filters.push(`[${label}bgsrc]${fill},boxblur=25:4,eq=brightness=-0.20[${label}bg]`);
+            filters.push(`[${label}fgsrc]${fit}[${label}fg]`);
+            filters.push(`[${label}bg][${label}fg]overlay=(W-w)/2:(H-h)/2,${timing}`);
+          } else {
+            const framing = ratioDifference < 0.04 ? fill : `${fit},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x141a17`;
+            filters.push(`[${videoInput}:v]${cropFilter}${retime}${framing},${timing}`);
+          }
           if (segment.ctaOverlay) {
             const ctaInput = inputIndex++;
             inputArgs.push('-loop', '1', '-framerate', '24', '-t', String(segment.duration), '-i', segment.ctaOverlay);
@@ -1322,91 +1333,7 @@ app.get('/api/jobs/:id', (request, response) => {
   return response.json({ job: publicJob(job) });
 });
 
-function checkedCaptionEdits(edits, cues, shots) {
-  if (!Array.isArray(edits) || edits.length > cues.length) throw new Error('字幕编辑内容无效。');
-  const seen = new Set();
-  const normalized = edits.map((entry) => {
-    const { shotId, text, start, end } = entry || {};
-    const shot = shots.find((item) => item.id === shotId);
-    if (!shot || seen.has(shotId) || !cues.some((cue) => cue.shotId === shotId)
-      || !validSpeech(text) || !normalizeSpeech(text)
-      || !Number.isFinite(start) || !Number.isFinite(end)) throw new Error('请选择已有字幕并填写 1–120 字。');
-    const from = Math.round(start * 1000);
-    const to = Math.round(end * 1000);
-    if (from < shot.start_seconds * 1000 || to > shot.end_seconds * 1000 || to - from < minimumCaptionSeconds * 1000) {
-      throw new Error(`「${shot.label}」的字幕须在该镜头内，并至少显示 ${minimumCaptionSeconds} 秒。`);
-    }
-    seen.add(shotId);
-    return { shotId, text: normalizeSpeech(text), start: from / 1000, end: to / 1000 };
-  });
-  return normalized.sort((left, right) => left.start - right.start);
-}
-
-app.post('/api/jobs/:id/finish', async (request, response) => {
-  const job = jobs.get(request.params.id);
-  if (!job) return response.status(404).json({ error: '未找到成片。' });
-  const { music, voiceVersionId, placement = 'center', transition = 'cut', soundBridge = false, captionMotion = false, captionEdits: requestedEdits = [] } = request.body || {};
-  if (typeof transition !== 'string' || !Object.hasOwn(transitionOptions, transition)
-    || typeof soundBridge !== 'boolean' || typeof captionMotion !== 'boolean') {
-    return response.status(400).json({ error: '请选择有效的转场、现场声和字幕设置。' });
-  }
-  if (typeof music !== 'string' || !Object.hasOwn(soundtrackOptions, music)) return response.status(400).json({ error: '请选择可用的配乐。' });
-  const voiceVersion = job.narrationVersions?.find((entry) => entry.id === voiceVersionId);
-  if (voiceVersionId != null && !voiceVersion) return response.status(404).json({ error: '未找到配音版本。' });
-  const formatName = primaryFormat(job);
-  const source = voiceVersion ? voiceVersion.outputs[formatName] : primaryOutput(job);
-  if (job.status !== 'completed' || !source || !job.selectedShots?.length || !job.referencePath || runningExports.has(job.id)) {
-    return response.status(409).json({ error: '成片还在准备中，请稍后重试。' });
-  }
-  const shots = job.selectedShots.map((shot) => job.attempts.find((attempt) => attempt.number === shot.attemptNumber));
-  if (shots.some((attempt) => !attempt?.videoUrl)) return response.status(409).json({ error: '分镜原片缺失，无法合成包装版。' });
-  if (typeof placement !== 'string' || !Object.hasOwn(endCardPlacements, placement) || (formatName !== '16:9' && placement !== 'center')) {
-    return response.status(400).json({ error: '请选择适用当前画幅的片尾位置。' });
-  }
-  const soundtrack = resolveSoundtrack(music, job.product.tone);
-  const cues = (voiceVersion || job.narration)?.cues || [];
-  const audioCuts = soundBridge && job.ambienceUrl ? sceneSoundCutPoints(job.storyboard, cues) : [];
-  if (soundBridge && !audioCuts.length) return response.status(400).json({ error: '当前成片没有可交叠的现场声切点。' });
-  if (captionMotion && !cues.length) return response.status(400).json({ error: '当前成片没有已对齐的字幕。' });
-  let captionEdits;
-  try {
-    captionEdits = checkedCaptionEdits(requestedEdits, cues, job.storyboard.shots);
-  } catch (error) {
-    return response.status(400).json({ error: error.message });
-  }
-  const baseKey = finishVersionKey(voiceVersion?.id, soundtrack, placement, { transition, soundBridge, captionMotion });
-  const key = captionEdits.length ? `${baseKey}-captions-${crypto.createHash('sha256').update(JSON.stringify(captionEdits)).digest('hex').slice(0, 20)}` : baseKey;
-  const format = outputFormats[formatName];
-  runningExports.add(job.id);
-  try {
-    const previous = job.finishedOutputs?.[key];
-    if (previous && await fs.access(path.join(mediaRoot, path.basename(previous.videoUrl))).then(() => true, () => false)) {
-      return response.json({ job: publicJob(job), output: previous });
-    }
-    const filename = `${job.id}-finished-${key}.mp4`;
-    const settings = {
-      soundtrack, cues, placement, transition, audioCuts, captionMotion,
-      captions: applyCaptionEdits(cues, captionEdits), captionEdited: captionEdits.length > 0,
-    };
-    const tracks = await composeAd(job, shots, job.referencePath, path.join(mediaRoot, filename), format, source, undefined, settings);
-    const edition = [soundtrackOptions[soundtrack], endCardPlacements[placement],
-      transition === 'dissolve' && transitionOptions[transition], soundBridge && '声音跨切', captionMotion && '动态字幕', captionEdits.length && '字幕修整'].filter(Boolean).join('-');
-    const output = {
-      ...source, soundtrack, placement, transition, audioCuts, captionMotion,
-      ...(captionEdits.length && { captionEdits, settingsKey: baseKey, voiceVersionId: voiceVersion?.id || null }),
-      captionsUrl: tracks.captionsUrl, ...(tracks.subtitleFileUrl && { subtitleFileUrl: tracks.subtitleFileUrl }),
-      videoUrl: `/media/${filename}`,
-      fileName: `${safeText(job.product.name, 18)}-包装版-${edition}-${format.key}.mp4`,
-    };
-    await updateJob(job, { finishedOutputs: { ...job.finishedOutputs, [key]: output } });
-    return response.json({ job: publicJob(job), output });
-  } catch (error) {
-    console.error('成片包装失败：', error.message);
-    return response.status(500).json({ error: '成片包装失败，请重试。' });
-  } finally {
-    runningExports.delete(job.id);
-  }
-});
+mountFinishRoutes(app, { jobs, mediaRoot, runningExports, composeAd, updateJob, publicJob });
 
 app.post('/api/jobs/:id/recompose', async (request, response) => {
   const job = jobs.get(request.params.id);
