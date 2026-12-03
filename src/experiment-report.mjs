@@ -31,6 +31,18 @@ export function experimentMarkdown(pairs, { hourlyRate, now = new Date() } = {})
       const { baseline: b, audit: a } = p;
       return [pairLabel(p), cell(p.revisionPolicy || '早期规则'), p.pairedSubmission ? '同期提交' : '分开运行', `${num(b.wallSeconds)} → ${num(a.wallSeconds)}`, `${num(b.afterPlanSeconds)} → ${num(a.afterPlanSeconds)}；${delta(diff(a.afterPlanSeconds, b.afterPlanSeconds))}`, `${num(b.wanCalls, 0)} → ${num(a.wanCalls, 0)}`, `${num(b.wanSeconds)} → ${num(a.wanSeconds)}`, `${cost(b.wanSeconds)} → ${cost(a.wanSeconds)}`];
     })) : '暂无独立运行对照。',
+    ...pairs.some((pair) => pair.visuals) ? [
+      '## 动态原片诊断',
+      '相似度按可定位的取样点汇总。低运动占比按有帧差的点汇总，阈值为 1%。同时报告有效点和镜头覆盖率。',
+      table(['对照', '版本', '平均相似度', '商品定位点', '低运动占比', '低运动点', '分析镜头数'],
+        pairs.filter((pair) => pair.visuals).flatMap((pair) => ['baseline', 'audit'].map((arm) => {
+          const value = pair.visuals[arm];
+          const labels = pair.method === 'creative' ? ['固定双镜', '选案版']
+            : pair.method === 'shared-first-round' ? ['首轮版', '质检选片'] : ['直接生成', '质检闭环'];
+          return [pairLabel(pair), labels[arm === 'audit' ? 1 : 0], num(value.mean, 3), `${value.locatedSamples}/${value.samples}`,
+            value.lowMotion == null ? '—' : `${num(value.lowMotion * 100)}%`, `${value.low}/${value.motionSamples}`, `${value.diagnosedClips}/${value.totalClips}`];
+        }))),
+    ] : [],
     '## 人工盲评：逐组报告',
     '只统计已提交或导入的人工盲评，三项评分均为 1–5 分。下面是每组的均分和偏好票数，差值为闭环减首轮或基线。没有评分的组不产生分数；少量分数只描述这些样片。',
     ...[['同源画质：同次生成的首轮 vs 闭环选片', shared], ['独立运行画质：单向基线 vs 闭环', performance]].flatMap(([title, group]) => [

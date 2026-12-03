@@ -1,4 +1,4 @@
-export const productTones = Object.freeze(['清新日常', '极简质感']);
+export const productTones = Object.freeze(['清新日常', '极简质感', '温暖治愈', '科技未来']);
 export const productReferencePrompt = 'Show the product from the reference in a simple everyday setting. Use a clear, plausible interaction and a deliberate camera move to reveal a visible detail. Preserve the appearance shown in the reference.';
 
 export const defaultProduct = Object.freeze({

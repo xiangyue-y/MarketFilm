@@ -4,6 +4,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { reviewMetrics, receiptFormat, maxReviewGroups } from '../protocol/blind-review.mjs';
 import { brandName } from '../protocol/brand.mjs';
+import { summarizeVisualSignals } from './experiment-visuals.mjs';
 import { renderOfflineReview, renderOfflineReviewSet } from './offline-review.mjs';
 
 const validToken = (value) => typeof value === 'string' && /^[a-f0-9]{48}$/.test(value);
@@ -44,7 +45,7 @@ function firstRoundStatus(job) {
   return job.firstRoundOutput ? 'ready' : 'available';
 }
 
-export async function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primaryOutput, renderFirstRound, renderOpening }) {
+export async function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primaryOutput, renderFirstRound, renderOpening, diagnose }) {
   const sessionPath = (token) => path.join(evaluationsRoot, `${token}.json`);
   const votePath = (token) => path.join(evaluationsRoot, `${token}.vote.json`);
   const read = async (file) => fs.readFile(file, 'utf8').then(JSON.parse).catch((error) => {
@@ -55,6 +56,9 @@ export async function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, 
   const comparisonOutput = (job) => job?.status === 'completed' && !job.compositionWarning && primaryOutput(job);
   const manualPath = (key) => path.join(evaluationsRoot, `comparison-${key}.json`);
   const manualPairs = new Map();
+  const visualSummaryPath = (key) => path.join(evaluationsRoot, `visual-v1-${key}.json`);
+  const pendingVisuals = new Map();
+
   for (const file of await fs.readdir(evaluationsRoot)) {
     const key = /^comparison-([a-f0-9]{64})\.json$/.exec(file)?.[1];
     if (!key) continue;
@@ -176,7 +180,7 @@ export async function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, 
       const [vote, grading] = await Promise.all([read(votePath(id)), read(path.join(evaluationsRoot, `${id}.recall.json`))]);
       return vote && { ...vote, id, grading };
     }));
-    const pairs = experimentPairs().map(({ key, inputKey, baseline, audit, method, firstRound, output, name, createdAt, clips }) => {
+    const pairs = await Promise.all(experimentPairs().map(async ({ key, inputKey, baseline, audit, method, firstRound, output, name, createdAt, clips }) => {
       const paired = votes.filter((vote) => vote?.key === key && vote.jobIds.baseline === baseline.id && vote.jobIds.audit === audit.id);
       const stats = (mode) => {
         if (method === 'manual') return {};
@@ -192,7 +196,7 @@ export async function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, 
         return { ...(method !== 'shared-first-round' ? usage(job) : {}), ...creative, means: Object.fromEntries(scores.map((metric) => [metric, average(paired.map((vote) => vote.scores[mode][metric]))])) };
       };
       return {
-        key, inputKey, method, firstRound, name: name || baseline.product.name, seed: baseline.seed, duration: clips ? undefined : baseline.duration, createdAt: createdAt || audit.createdAt, votes: paired.length,
+        key, inputKey, method, firstRound, visuals: await read(visualSummaryPath(key)).catch(() => null), name: name || baseline.product.name, seed: baseline.seed, duration: clips ? undefined : baseline.duration, createdAt: createdAt || audit.createdAt, votes: paired.length,
         revisionPolicy: audit.revisionPolicy || null, pairedSubmission: Boolean(baseline.pairedRunId && baseline.pairedRunId === audit.pairedRunId),
         baseline: { ...stats('baseline'), jobId: method === 'shared-first-round' ? null : baseline.id, output: output.baseline },
         audit: { ...stats('audit'), jobId: audit.id, output: output.audit },
@@ -210,8 +214,47 @@ export async function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, 
           })),
         }),
       };
-    });
+    }));
     response.json({ pairs });
+  });
+
+  app.post('/api/experiments/:key/visuals', async (request, response) => {
+    const pair = experimentPairs().find((entry) => entry.key === request.params.key);
+    if (!pair || !diagnose) return response.status(404).json({ error: '没有可分析的成片对照。' });
+    let work = pendingVisuals.get(pair.key);
+    if (!work && pendingVisuals.size) return response.status(429).json({ error: '有另一组实验正在分析，请稍后重试。' });
+    if (!work) {
+      work = (async () => {
+        const summaries = {};
+        for (const arm of ['baseline', 'audit']) {
+          const job = pair.method === 'shared-first-round' && arm === 'baseline' ? pair.audit : pair[arm];
+          const usesFirstRound = pair.output[arm].videoUrl === job.firstRoundOutput?.videoUrl;
+          const attempts = usesFirstRound ? firstRoundAttempts(job) : (job.selectedShots || []).map((selected) =>
+            job.attempts?.find((attempt) => attempt.number === selected.attemptNumber && attempt.shotId === selected.shotId));
+          const results = [];
+          for (const attempt of attempts) {
+            if (!attempt?.videoUrl) continue;
+            try { results.push(await diagnose(job, attempt)); }
+            catch (error) { if (error.status === 429) throw error; }
+          }
+          summaries[arm] = summarizeVisualSignals(results, attempts.length);
+        }
+        if (!summaries.baseline.diagnosedClips && !summaries.audit.diagnosedClips) throw Object.assign(new Error('对照组没有可用的原片。'), { status: 409 });
+        const result = { ...summaries, analyzedAt: new Date().toISOString(), scope: 'selected-raw-clips' };
+        const target = visualSummaryPath(pair.key);
+        const temporary = `${target}.tmp`;
+        try {
+          await fs.writeFile(temporary, JSON.stringify(result));
+          await fs.rename(temporary, target);
+        } finally {
+          await fs.rm(temporary, { force: true });
+        }
+        return result;
+      })().finally(() => pendingVisuals.delete(pair.key));
+      pendingVisuals.set(pair.key, work);
+    }
+    try { return response.json({ visuals: await work }); }
+    catch (error) { return response.status(error.status || 500).json({ error: error.status ? error.message : '视觉指标分析失败，请重试。' }); }
   });
 
   app.post('/api/experiments/:key/first-round', async (request, response) => {

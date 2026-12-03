@@ -217,7 +217,7 @@ function App() {
       setSelectedProposal(result.selectedProposal);
       const primaryPrompt = result.storyboard.shots.find((shot) => shot.kind === 'wan')?.visual_prompt || product.prompt;
       setProduct((current) => ({ ...current, prompt: primaryPrompt, hook: result.storyboard.shots[0].copy }));
-      setPlanInfo({ source: result.source, model: result.model, reason: result.reason || '', elapsedMs: result.elapsedMs });
+      setPlanInfo({ source: result.source, model: result.model, planId: result.planId, reason: result.reason || '', elapsedMs: result.elapsedMs });
       setActiveScene(result.storyboard.shots[0].id);
       const acceptedGoal = goal ? result.storyboard.campaign.objective : '';
       setPlannedGoal(acceptedGoal);
@@ -268,6 +268,7 @@ function App() {
       form.append('storyboard', JSON.stringify({ ...storyboard, shots: storyboard.shots.map((shot) => ({ ...shot, voiceover: shot.voiceover?.trim() })) }));
       form.append('mode', mode);
       form.append('outputFormat', outputFormat);
+      if (planInfo.planId) form.append('planId', planInfo.planId);
       if (mode === 'creative-compare') {
         form.append('proposal', JSON.stringify(selectedProposal));
         form.append('strategy', strategy);

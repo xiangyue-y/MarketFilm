@@ -82,7 +82,7 @@ function SignalTrace({ points, field, duration, min, max, threshold }) {
   return <canvas className="diagnostic-trace" ref={canvas} aria-hidden="true" />;
 }
 
-export default function QualityTimeline({ jobId, attemptNumber, issues, categories, onSeek, onRevise, currentTime }) {
+export default function QualityTimeline({ jobId, attemptNumber, issues, categories, onSeek, onRevise, onAnalysis, currentTime }) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
@@ -100,6 +100,7 @@ export default function QualityTimeline({ jobId, attemptNumber, issues, categori
       const json = await response.json();
       if (!response.ok) throw new Error(json.error || '原片分析失败，请重试。');
       setData(json);
+      onAnalysis?.({ appearance: json.appearance, elapsedMs: json.elapsedMs });
       setSelection(null);
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure.message);

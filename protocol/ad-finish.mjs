@@ -4,12 +4,19 @@ export const soundtrackOptions = {
   auto: '按广告风格匹配',
   piano: '柔和钢琴',
   upbeat: '轻快爵士',
+  warm: '温暖原声',
+  tech: '电子氛围',
   none: '无背景音乐',
 };
 
 export function resolveSoundtrack(choice, tone) {
   if (choice !== 'auto') return choice;
-  return tone === '极简质感' ? 'piano' : 'upbeat';
+  switch (tone) {
+    case '极简质感': return 'piano';
+    case '温暖治愈': return 'warm';
+    case '科技未来': return 'tech';
+    default: return 'upbeat';
+  }
 }
 
 export const endCardPlacements = { center: '居中', left: '左侧', right: '右侧' };

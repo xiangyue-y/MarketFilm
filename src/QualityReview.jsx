@@ -68,7 +68,7 @@ function reviewOutcome(review) {
   return '模型未确认这轮达到通过条件，请结合画面检查。';
 }
 
-export function QualityDetails({ job, attempt, onFrame, onSeek, onRevise, currentTime }) {
+export function QualityDetails({ job, attempt, onFrame, onSeek, onRevise, onAnalysis, currentTime }) {
   const review = attempt.review;
   const shot = job.storyboard?.shots?.find((item) => item.id === attempt.shotId);
   const selected = job.selectedShots?.find((item) => item.shotId === attempt.shotId);
@@ -95,7 +95,7 @@ export function QualityDetails({ job, attempt, onFrame, onSeek, onRevise, curren
       <strong data-result={result}>{result}</strong>
     </div>
     {attempt.videoUrl && <QualityTimeline key={`${job.id}-${attempt.number}`} jobId={job.id} attemptNumber={attempt.number}
-      issues={issues} categories={categories} currentTime={currentTime} onSeek={(seconds) => onSeek(seconds, attempt)}
+      issues={issues} categories={categories} onAnalysis={(result) => onAnalysis?.(attempt.number, result)} currentTime={currentTime} onSeek={(seconds) => onSeek(seconds, attempt)}
       onRevise={canRevise ? reviseIssue : undefined} />}
     {review?.status !== 'completed' ? <p>{job.mode === 'baseline' ? '可播放镜头原片检查画面。' : '这轮没有完整的质检结果，可播放原片检查。'}</p> : <>
       <p>{reviewOutcome(review)} {adopted ? '已用于成片。' : selected ? '成片采用了同镜头的另一轮。' : ''}</p>

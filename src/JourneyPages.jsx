@@ -1,3 +1,4 @@
+import CollaborationFlow from './CollaborationFlow.jsx';
 import { applyCaptionEdits, endCardPlacements, finishOutputKey, finishVersionKey, resolveSoundtrack, sceneSoundCutPoints, soundtrackOptions, transitionOptions } from '../protocol/ad-finish.mjs';
 import { useState } from 'react';
 import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Check, ChevronRight, CircleAlert, Clapperboard, GitCompareArrows, LoaderCircle, RefreshCw, ScanEye, X } from 'lucide-react';
@@ -74,6 +75,7 @@ function GenerationShots({ job, onInspect }) {
 }
 
 export function ResultPage({ job, voiceVersion, busy, resumeAt, onNavigate, onSource, onVoiceChange }) {
+  const [flowNode, setFlowNode] = useState(null);
   const output = voiceVersion?.outputs?.[primaryFormat(job)] || primaryOutput(job);
   const revision = job.userRevision;
   const selection = job.shotSelection;
@@ -94,6 +96,7 @@ export function ResultPage({ job, voiceVersion, busy, resumeAt, onNavigate, onSo
     <h1 tabIndex={-1}>{revision ? `正在修改「${revision.shotLabel}」` : creativeLabel || '正在制作广告'}</h1>
     <p role="status">{job.message}</p>
     <div className="journey-progress-bar"><progress aria-label="任务总进度" value={progress} max="100" /><strong aria-hidden="true">{progress}%</strong></div>
+    <CollaborationFlow job={job} active={flowNode} onSelect={setFlowNode} compact />
     <GenerationShots job={job} onInspect={(shotId) => onNavigate('process', shotId)} />
     <button className="button button-secondary" type="button" onClick={() => onNavigate('process')}><Activity size={16} />查看生成详情</button>
   </main>;
@@ -130,7 +133,7 @@ export function ResultPage({ job, voiceVersion, busy, resumeAt, onNavigate, onSo
         {!!job.selectedShots?.length && <TaskLink icon={Clapperboard} title="成片包装" text="配乐、品牌片尾与原版对照" onClick={() => onNavigate('finish')} />}
         <TaskLink icon={AudioLines} title="编辑配音" text="修改口播或换音色，保留画面" onClick={() => onNavigate('narration')} />
         <TaskLink icon={ArrowDownToLine} title="其他画幅与版本" text="切换版本，按所需画幅比例导出" onClick={() => onNavigate('export')} />
-        <TaskLink icon={Activity} title="查看生成详情" text="查看各镜头的生成过程和耗时" onClick={() => onNavigate('process')} />
+        <TaskLink icon={Activity} title="查看生成详情" text="回看模型流转、耗时和逐镜返工" onClick={() => onNavigate('process')} />
       </div>
     </section>
   </main>;

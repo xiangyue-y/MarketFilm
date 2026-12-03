@@ -86,7 +86,7 @@ export function mountFinishRoutes(app, { jobs, mediaRoot, runningExports, compos
         transition === 'dissolve' && transitionOptions[transition], soundBridge && '声音跨切', captionMotion && '动态字幕', captionEdits.length && '字幕修整'].filter(Boolean).join('-');
       const output = {
         format: formatName, width: format.width, height: format.height, framing: tracks.framing,
-        soundtrack, placement, transition, audioCuts, captionMotion, settingsKey: baseKey, configurationKey,
+        renderMs: tracks.renderMs, soundtrack, placement, transition, audioCuts, captionMotion, settingsKey: baseKey, configurationKey,
         voiceVersionId: voiceVersion?.id || null, ...(captionEdits.length && { captionEdits }),
         captionsUrl: tracks.captionsUrl, ...(tracks.subtitleFileUrl && { subtitleFileUrl: tracks.subtitleFileUrl }),
         videoUrl: `/media/${filename}`,

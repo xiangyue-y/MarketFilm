@@ -243,10 +243,12 @@ export async function mountImageJobs(app, { directory, assets, sampleImage, comf
     try {
       while (queue.length) {
         const job = queue.shift();
+        const started = Date.now();
         try { await run(job); }
         catch (error) {
           Object.assign(job, { status: 'failed', message: error.cause ? '暂时无法连接图像服务，请检查服务后重试。' : error.message });
         }
+        job.elapsedMs = Date.now() - started;
         job.finishedAt = new Date().toISOString();
         await save(job).catch((error) => console.error('无法保存图像任务', job.id, error.message));
       }
@@ -308,4 +310,6 @@ export async function mountImageJobs(app, { directory, assets, sampleImage, comf
       return response.status(400).json({ error: error.message });
     }
   });
+  return { byCandidate: (assetId) => [...jobs.values()].find((job) =>
+    job.mode === 'storyboard' && job.candidates?.some((item) => item.id === assetId)) };
 }

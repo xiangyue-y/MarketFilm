@@ -50,14 +50,12 @@ async function fileStamp(file) {
   return stat?.isFile() ? [file, stat.size, stat.mtimeMs] : null;
 }
 
-export function mountDiagnosticsRoutes(app, { jobs, mediaRoot, storageRoot, modelPath, assets, askPlanner, plannerModel }) {
+export function createDiagnostics({ mediaRoot, storageRoot, modelPath, assets, askPlanner, plannerModel, updateJob }) {
   const cacheRoot = path.join(storageRoot, 'visual-diagnostics');
   const pending = new Map();
 
-  app.post('/api/jobs/:id/attempts/:number/diagnostics', async (request, response) => {
-    const job = jobs.get(request.params.id);
-    const attempt = job?.attempts?.find((item) => item.number === Number(request.params.number));
-    if (!attempt?.videoUrl?.startsWith('/media/')) return response.status(404).json({ error: '没有可分析的镜头原片。' });
+  async function analyze(job, attempt) {
+    if (!attempt?.videoUrl?.startsWith('/media/')) throw Object.assign(new Error('没有可分析的镜头原片。'), { status: 404 });
     const videoPath = path.join(mediaRoot, path.basename(attempt.videoUrl));
     const shot = job.storyboard?.shots?.find((item) => item.id === attempt.shotId);
     const detailId = shot?.id === 'detail' && shot.reference_asset_id;
@@ -65,22 +63,24 @@ export function mountDiagnosticsRoutes(app, { jobs, mediaRoot, storageRoot, mode
 
     try {
       const [clip, ref, weights] = await Promise.all([fileStamp(videoPath), fileStamp(referencePath), fileStamp(modelPath)]);
-      if (!clip) return response.status(404).json({ error: '镜头原片文件已找不到。' });
+      if (!clip) throw Object.assign(new Error('镜头原片文件已找不到。'), { status: 404 });
       const key = createHash('sha256').update(JSON.stringify([diagnosticsVersion, clip, ref, weights, plannerModel, job.product?.name])).digest('hex');
       const cache = path.join(cacheRoot, `${key}.json`);
       const cached = await fs.readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
-      if (cached?.version === diagnosticsVersion) return response.json(cached);
+      if (cached?.version === diagnosticsVersion) return cached;
       let work = pending.get(key);
       if (!work) {
-        if (pending.size >= 2) return response.status(429).json({ error: '有其他镜头正在分析，请稍后重试。' });
+        if (pending.size >= 2) throw Object.assign(new Error('有其他镜头正在分析，请稍后重试。'), { status: 429 });
         work = (async () => {
           await fs.mkdir(cacheRoot, { recursive: true });
           const directory = await fs.mkdtemp(path.join(cacheRoot, 'frames-'));
           try {
-            const result = await measureVideoSignals({
+            const started = Date.now();
+            const measured = await measureVideoSignals({
               videoPath, referencePath: ref && referencePath, modelPath: weights && modelPath, directory,
               locateProduct: (reference, frames) => locateProduct(askPlanner, job.product?.name || '参考图中的商品', reference, frames),
             });
+            const result = { ...measured, elapsedMs: Date.now() - started, analyzedAt: new Date().toISOString() };
             if (result.appearance !== 'unavailable') {
               const temp = path.join(directory, 'diagnostics.json');
               await fs.writeFile(temp, JSON.stringify(result));
@@ -93,10 +93,36 @@ export function mountDiagnosticsRoutes(app, { jobs, mediaRoot, storageRoot, mode
         })().finally(() => pending.delete(key));
         pending.set(key, work);
       }
-      return response.json(await work);
+      return await work;
     } catch (error) {
+      if (error.status) throw error;
       console.error('镜头诊断失败：', error.message);
-      return response.status(500).json({ error: '无法读取这轮原片的诊断数据，请重试。' });
+      throw Object.assign(new Error('无法读取这轮原片的诊断数据，请重试。'), { status: 500 });
+    }
+  }
+
+  return async (job, attempt) => {
+    const result = await analyze(job, attempt);
+    const existing = job.visualDiagnostics?.[attempt.number];
+    if (existing?.analyzedAt !== result.analyzedAt || existing?.appearance !== result.appearance) {
+      const observation = {
+        appearance: result.appearance, elapsedMs: result.elapsedMs, analyzedAt: result.analyzedAt,
+        samples: result.points.length,
+      };
+      await updateJob(job, { visualDiagnostics: { ...job.visualDiagnostics, [attempt.number]: observation } });
+    }
+    return result;
+  };
+}
+
+export function mountDiagnosticsRoutes(app, { jobs, diagnose }) {
+  app.post('/api/jobs/:id/attempts/:number/diagnostics', async (request, response) => {
+    const job = jobs.get(request.params.id);
+    const attempt = job?.attempts?.find((item) => item.number === Number(request.params.number));
+    try {
+      return response.json(await diagnose(job, attempt));
+    } catch (error) {
+      return response.status(error.status || 500).json({ error: error.status ? error.message : '无法保存镜头诊断结果。' });
     }
   });
 }

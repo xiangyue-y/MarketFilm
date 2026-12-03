@@ -1,7 +1,8 @@
 import { SynchronizedComparison } from './VideoWorkspace.jsx';
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, Check, ChevronRight, CircleAlert, Film, FileVideo2, LoaderCircle, RefreshCw, ScanEye } from 'lucide-react';
+import { ArrowUpRight, Check, ChevronRight, Film, FileVideo2, LoaderCircle, RefreshCw, ScanEye } from 'lucide-react';
 import { clockLabel, frameStyle, imageAsset, progressPercent, StatusDot } from './ui.jsx';
+import CollaborationFlow from './CollaborationFlow.jsx';
 import { QualityDetails, QualityOverview } from './QualityReview.jsx';
 import { hasClosingOverlay } from '../protocol/storyboard.mjs';
 import { actionCutTimeScale, outputFormats, primaryFormat, primaryOutput, usesRetimedShots } from '../protocol/presentation.mjs';
@@ -90,15 +91,6 @@ function buildOutputSegments(job) {
     ];
   });
   return segments.filter((segment) => segment.duration > 0);
-}
-
-function WorkflowStep({ step, state, active, onClick, duration }) {
-  const indicator = state === 'done' ? <Check size={14} /> : state === 'current' ? <LoaderCircle size={14} className="spin" /> : state === 'warning' || state === 'error' ? <CircleAlert size={14} /> : <span>{state === 'skipped' ? '–' : step.index}</span>;
-  return <button type="button" className={`workflow-step ${state} ${active ? 'active' : ''}`} aria-pressed={active} onClick={onClick}>
-    <span className="workflow-indicator">{indicator}</span>
-    <span className="workflow-copy"><span className="workflow-title"><strong>{step.label}</strong><small>{step.model}</small></span><span>{state === 'current' ? duration || step.description : state === 'done' ? '已完成 · 点击检查结果' : state === 'skipped' ? '本次未执行' : state === 'warning' ? '需要人工复核' : state === 'error' ? '执行失败' : step.description}</span></span>
-    <ChevronRight size={16} className="workflow-chevron" />
-  </button>;
 }
 
 function shotTiming(job, attempt) {
@@ -217,6 +209,7 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
   const adoptedNumber = job?.selectedShots?.find((item) => item.shotId === initialShotId)?.attemptNumber;
   const initialAttempt = shotAttempts.find((attempt) => attempt.number === adoptedNumber) || shotAttempts.at(-1);
   const initialFrame = firstIssueFrame(initialAttempt);
+  const [observations, setObservations] = useState({});
   const [stageOverride, setSelectedStage] = useState(initialShotId ? 'review' : null);
   const [mediaMode, setMediaMode] = useState(initialFrame ? 'evidence' : initialShotId ? 'raw' : 'final');
   const [attemptNumber, setAttemptNumber] = useState(initialAttempt?.number ?? null);
@@ -244,7 +237,8 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
   const progress = progressPercent(job?.progress);
   const selectedStage = stageOverride || workflowSteps.find((step) => getWorkflowStepState(job, step.key) === 'current')?.key
     || (job?.status === 'completed' ? 'compose' : 'prepare');
-  const activeStep = workflowSteps.find((step) => step.key === selectedStage) || workflowSteps[0];
+  const inspectorStage = selectedStage === 'diagnostics' ? 'review' : selectedStage === 'frames' ? 'wan' : selectedStage;
+  const activeStep = workflowSteps.find((step) => step.key === inspectorStage) || workflowSteps[0];
   const reviewModel = review?.model || job?.plannerModel || job?.attempts?.find((attempt) => attempt.review?.model)?.review.model || '质检模型';
   const revisionModel = job?.plannerModel || reviewModel;
   const stepModels = { review: reviewModel, revision: revisionModel, wan: job?.model, narration: job?.narration?.provider?.split(' · ')[0] };
@@ -260,7 +254,7 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
       return entry.stage === 'ffmpeg';
     });
   }
-  const filteredLogs = filteredLogsForStage(selectedStage);
+  const filteredLogs = filteredLogsForStage(inspectorStage);
 
   function applyPendingSeek() {
     if (pendingSeek.current == null || !player.current || player.current.readyState < 1) return;
@@ -388,30 +382,31 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
 
     <section className="process-flow-panel">
       <div className="process-panel-heading">
-        <h2>{selectedStage === 'review' ? '画面质检' : '生成过程'}</h2>
+        <h2>{inspectorStage === 'review' ? '画面质检' : '生成过程'}</h2>
         {showProgress && <div className="process-total-progress" aria-hidden="true">
           <span className="panel-kicker">任务总进度</span>
           <strong className="process-percent">{progress}%</strong>
         </div>}
       </div>
       {showProgress && <progress className={`process-progress ${job.status}`} aria-label="任务总进度" max="100" value={progress} />}
+      {job && <CollaborationFlow job={{ ...job, visualDiagnostics: { ...job.visualDiagnostics, ...observations } }}
+        active={selectedStage} onSelect={setSelectedStage} />}
+      {selectedStage === 'frames' && <div className="collab-frame-evidence">
+        {(job?.storyboard?.shots || []).filter((shot) => shot.start_frame_asset_id).map((shot) => <figure key={shot.id}>
+          <img src={`/api/assets/${shot.start_frame_asset_id}/image`} alt={`${shot.label}的确认首帧`} loading="lazy" />
+          <figcaption>{shot.label}</figcaption>
+        </figure>)}
+      </div>}
       {job && <QualityOverview job={job} selectedAttempt={selectedAttempt} onSelect={openReview} />}
-      {selectedAttempt && selectedStage === 'review' && <QualityDetails job={job} attempt={selectedAttempt} onFrame={selectReviewFrame} onSeek={inspectOriginal} onRevise={onRevise}
+      {selectedAttempt && inspectorStage === 'review' && <QualityDetails job={job} attempt={selectedAttempt} onFrame={selectReviewFrame} onSeek={inspectOriginal} onRevise={onRevise}
+        onAnalysis={(number, result) => setObservations((current) => ({ ...current, [number]: result }))}
         currentTime={showingFinal ? undefined : currentTime} />}
-      <div className="workflow-list">{workflowSteps.map((step, index) => {
-        const state = getWorkflowStepState(job, step.key);
-        return <div className="workflow-node" key={step.key}>
-          <WorkflowStep step={{ ...step, model: stepModel(step), index: String(index + 1).padStart(2, '0') }} state={state} active={selectedStage === step.key} duration={stepDuration(step.key)} onClick={() => setSelectedStage(step.key)} />
-          {index < workflowSteps.length - 1 && <span className={`workflow-link ${state === 'done' ? 'done' : ''}`} />}
-        </div>;
-      })}</div>
-      {selectedStage === 'wan' && job?.attempts?.some((attempt) => attempt.shotAttempt > 1) && <div className="workflow-loop"><RefreshCw size={14} />{revisionModel} 已根据质检结果修改指令并触发返工</div>}
       <div className="step-inspector">
-        <div className="step-inspector-heading"><span className={`model-label ${activeModel.toLowerCase().replaceAll('.', '').replaceAll(' ', '-')}`}>{activeModel}</span><strong>{activeStep.label}</strong>{job && <small>{stepDuration(selectedStage)}</small>}</div>
+        <div className="step-inspector-heading"><span className={`model-label ${activeModel.toLowerCase().replaceAll('.', '').replaceAll(' ', '-')}`}>{activeModel}</span><strong>{activeStep.label}</strong>{job && <small>{stepDuration(inspectorStage)}</small>}</div>
         {!job ? <p>选择一条运行记录后，可以查看实际模型输入、生成轮次、质检帧和合成结果。</p>
           : selectedStage === 'prepare' ? <div className="inspector-facts"><span>商品<strong>{job.product?.name || '未命名商品'}</strong></span><span>目标受众<strong>{job.product?.audience || '未指定'}</strong></span><span>画幅比例<strong>{outputFormats[primaryFormat(job)].label}</strong></span>{job.profile?.width && job.profile?.height && <span>生成分辨率<strong>{job.profile.width} × {job.profile.height}</strong></span>}<span>实验 Seed<strong>{job.seed}</strong></span>{job.conditioning && <details className="conditioning-preview"><summary>查看 Wan 实际参考帧</summary><div className="conditioning-images"><figure><img alt="原商品参考图" src={job.assetId ? `/api/assets/${job.assetId}/image` : imageAsset}/><figcaption>原图 · {job.conditioning.sourceWidth} × {job.conditioning.sourceHeight}</figcaption></figure><figure><img alt="Wan 实际收到的参考帧" src={job.conditioning.url}/><figcaption>{job.conditioning.padded ? '补边保全画面' : '同比例缩放'} · {job.conditioning.width} × {job.conditioning.height}</figcaption></figure></div></details>}</div>
-            : selectedStage === 'wan' ? <div className="attempt-inspector">{selectedAttempt?.prompt && <details><summary>本轮画面指令</summary><p>{selectedAttempt.prompt}</p></details>}{selectedAttempt?.startGuide && <StartGuidePreview attempt={selectedAttempt} />}{selectedAttempt?.continuity && <ContinuityPreview attempt={selectedAttempt} />}</div>
-              : selectedStage === 'review' ? review ? <div className="review-inspector">{review.reason && <p>{review.reason}</p>}{review.consistencyWarning && <p className="warning-copy">{review.consistencyWarning}</p>}</div> : <p>{job.mode === 'baseline' ? '本次未启用画面质检。' : '质检完成后可查看结果。'}</p>
+            : inspectorStage === 'wan' ? <div className="attempt-inspector">{selectedAttempt?.prompt && <details><summary>本轮画面指令</summary><p>{selectedAttempt.prompt}</p></details>}{selectedAttempt?.startGuide && <StartGuidePreview attempt={selectedAttempt} />}{selectedAttempt?.continuity && <ContinuityPreview attempt={selectedAttempt} />}</div>
+              : inspectorStage === 'review' ? review ? <div className="review-inspector">{review.reason && <p>{review.reason}</p>}{review.consistencyWarning && <p className="warning-copy">{review.consistencyWarning}</p>}</div> : <p>{job.mode === 'baseline' ? '本次未启用画面质检。' : '质检完成后可查看结果。'}</p>
               : selectedStage === 'revision' ? <div className="revision-inspector">
                 {job.mode === 'baseline' ? <p>单向基线不执行质检返工。</p> : (job.storyboard?.shots || []).filter((shot) => shot.kind === 'wan').map((shot) => {
                   const attempts = (job.attempts || []).filter((attempt) => attempt.shotId === shot.id);

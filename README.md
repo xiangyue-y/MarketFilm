@@ -79,10 +79,7 @@ Windows PowerShell 用 `Copy-Item .env.example .env`。打开 `http://127.0.0.1:
 商品相似度由 GPT 定位与 DINOv2 特征余弦共同计算。可从下方地址安装固定版本的 ONNX 权重，或用 `DIAGNOSTICS_MODEL` 指定其路径。缺少权重或 GPT 定位不可用时，运动曲线及已有质检问题仍可查看。Linux x64 安装依赖时可用 `ONNXRUNTIME_NODE_INSTALL=skip npm ci` 跳过可选的 CUDA 推理组件。
 
 ```bash
-mkdir -p .models/dinov2-small
-curl -fL 'https://huggingface.co/onnx-community/dinov2-small-ONNX/resolve/08c606e3123472a388efa59181b677d428f69bbd/onnx/model_quantized.onnx' \
-  -o .models/dinov2-small/model.onnx
-printf '%s\n' '7cfc69bd1874d20b9dbecdab057f21aeac7b90c2f560bd0fb66af86c78024f62  .models/dinov2-small/model.onnx' | shasum -a 256 -c
+node --env-file-if-exists=.env scripts/fetch-diagnostics-model.mjs
 node --env-file-if-exists=.env scripts/test-visual-diagnostics.mjs
 ```
 

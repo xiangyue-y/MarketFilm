@@ -1,6 +1,6 @@
 import { dissolveTimeline } from './edit-transitions.mjs';
 import { mountFinishRoutes } from './finish-routes.mjs';
-import { mountDiagnosticsRoutes } from './diagnostics-routes.mjs';
+import { createDiagnostics, mountDiagnosticsRoutes } from './diagnostics-routes.mjs';
 import crypto from 'node:crypto';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -317,8 +317,21 @@ function logStage(job, stage, message, elapsedMs) {
   updateJob(job, { logs: [...job.logs, { stage, message, time: new Date().toISOString(), ...(elapsedMs === undefined ? {} : { elapsedMs }) }] });
 }
 
+function frameSource(shotId, assetId, source) {
+  if (source?.status !== 'completed' || !source.candidates?.some((item) => item.id === assetId)) return null;
+  return { shotId, assetId, model: source.model, createdAt: source.createdAt, finishedAt: source.finishedAt, elapsedMs: source.elapsedMs };
+}
+
 function publicJob(job) {
   const { referencePath: _privateReferencePath, ...safe } = job;
+  if (!safe.frameProvenance && !job.userRevision && !job.shotSelection) {
+    safe.frameProvenance = (job.storyboard?.shots || []).flatMap((shot) => {
+      const assetId = shot.start_frame_asset_id;
+      if (!assetId) return [];
+      const source = findImageJob.byCandidate(assetId);
+      return frameSource(shot.id, assetId, source) || [];
+    });
+  }
   if (safe.narration?.warnings?.length) {
     safe.narration = { ...safe.narration, warnings: safe.narration.warnings.map((warning) => warning.replaceAll('本机配音', '配音')) };
   }
@@ -1278,10 +1291,15 @@ async function planUserRevision(job, shot) {
   return rewritten;
 }
 
+const diagnose = createDiagnostics({
+  mediaRoot, storageRoot, assets, askPlanner, plannerModel: planner.modelId, updateJob,
+  modelPath: path.resolve(appRoot, process.env.DIAGNOSTICS_MODEL || '.models/dinov2-small/model.onnx'),
+});
+
 app.use(express.json({ limit: '2mb' }));
 app.use('/media', express.static(mediaRoot, { fallthrough: false, immutable: true, maxAge: '1h' }));
 await mountExperiments(app, {
-  jobs, mediaRoot, evaluationsRoot, primaryOutput,
+  jobs, mediaRoot, evaluationsRoot, primaryOutput, diagnose,
   async renderOpening(file) {
     const name = `${path.parse(file).name}-blind-opening-2s.mp4`;
     const output = path.join(mediaRoot, name);
@@ -1335,10 +1353,7 @@ app.get('/api/jobs/:id', (request, response) => {
 });
 
 mountFinishRoutes(app, { jobs, mediaRoot, runningExports, composeAd, updateJob, publicJob });
-mountDiagnosticsRoutes(app, {
-  jobs, mediaRoot, storageRoot, assets, askPlanner, plannerModel: planner.modelId,
-  modelPath: path.resolve(appRoot, process.env.DIAGNOSTICS_MODEL || '.models/dinov2-small/model.onnx'),
-});
+mountDiagnosticsRoutes(app, { jobs, diagnose });
 
 app.post('/api/jobs/:id/recompose', async (request, response) => {
   const job = jobs.get(request.params.id);
@@ -1480,6 +1495,8 @@ app.get('/api/jobs/:id/events', (request, response) => {
   subscribeToJob(job, response);
 });
 
+const preparedPlans = new Map();
+
 app.post('/api/plan', async (request, response) => {
   try {
     const product = normalizeProduct(request.body?.product || request.body);
@@ -1498,7 +1515,13 @@ app.post('/api/plan', async (request, response) => {
     if ((proposal || (product.creativeGoal && !offlinePreset)) && (result.source !== 'gpt' || result.visualFallbackShots?.length)) {
       return response.status(502).json({ error: '未能按广告目标生成完整的画面指令。请重试，或清空目标后使用普通分镜。' });
     }
-    return response.json({ ...result, plan: storyboardToScenes(result.storyboard), selectedProposal: proposal });
+    const planId = crypto.randomUUID();
+    if (preparedPlans.size >= 200) preparedPlans.delete(preparedPlans.keys().next().value);
+    preparedPlans.set(planId, { name: product.name, assetId: asset?.id, format: outputFormat,
+      objective: result.storyboard.campaign.objective, duration: result.storyboard.shots.at(-1).end_seconds,
+      model: result.model, source: result.source, elapsedMs: result.elapsedMs, selectedProposal: proposal?.title,
+    });
+    return response.json({ ...result, planId, plan: storyboardToScenes(result.storyboard), selectedProposal: proposal });
   } catch (error) {
     response.status(400).json({ error: error.message });
   }
@@ -1613,7 +1636,7 @@ app.post('/api/assets', withReferenceUpload, async (request, response) => {
   } catch (error) { return response.status(400).json({ error: error.message }); }
 });
 
-await mountImageJobs(app, {
+const findImageJob = await mountImageJobs(app, {
   directory: path.join(storageRoot, 'image-jobs'),
   assets,
   sampleImage,
@@ -1756,6 +1779,7 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
     const asset = request.file ? (await assets.save(request.file.buffer, request.file.originalname)).asset : await assets.load(request.body.assetId);
     if (request.body.assetId && !asset) throw new Error('选中的素材不存在。');
     const guidedShots = storyboard.shots.filter((shot) => shot.start_frame_asset_id);
+    const frameProvenance = [];
     if (guidedShots.length) {
       if (videoModel !== h3 || mode === 'creative-compare') throw new Error('分镜首帧需要使用 H3 生成。');
       const format = outputFormats[outputFormat];
@@ -1765,9 +1789,14 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
           throw new Error(`「${shot.label}」的首帧不存在或画幅不一致，请重新选择。`);
         }
         await fs.access(assets.imagePath(frame.id));
+        const source = frameSource(shot.id, frame.id, findImageJob.byCandidate(frame.id));
+        if (source) frameProvenance.push(source);
       }));
       await checkVideoWorkflow({}, 'MiniMaxH3AddGuide');
     }
+    const plan = preparedPlans.get(request.body.planId);
+    const planProvenance = plan?.format === outputFormat && plan.assetId === asset?.id && plan.name === product.name
+      && plan.duration === storyboard.shots.at(-1).end_seconds && plan.objective === storyboard.campaign.objective ? plan : undefined;
     const seed = normalizeSeed(request.body.seed);
     if (mode === 'creative-compare') {
       if (!isActionCut(storyboard) || videoModel !== h3 || storyboard.shots.some((shot) => shot.reference_mode || shot.reference_asset_id)) {
@@ -1782,6 +1811,7 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
       };
       const baseline = createJob(shared);
       const treatment = createJob({ ...shared, storyboard });
+      if (planProvenance) treatment.planProvenance = planProvenance;
       const planning = Object.fromEntries(['proposalMs', 'storyboardMs'].flatMap((key) => {
         const ms = Number(request.body[key]);
         return Number.isFinite(ms) && ms > 0 && ms <= 600_000 ? [[key, ms]] : [];
@@ -1798,7 +1828,11 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
     const pairedRunId = modes.length === 2 ? crypto.randomUUID() : undefined;
     const items = modes.map((strategy) => createJob({ product, storyboard, mode: strategy, narrationEnabled: request.body.narration !== 'false', seed, asset, pairedRunId, outputFormat }));
     const key = await buildExperimentKey(items[0]);
-    items.forEach((job) => { job.experimentKey = key; });
+    items.forEach((job) => {
+      job.experimentKey = key;
+      if (frameProvenance.length) job.frameProvenance = frameProvenance;
+      if (planProvenance) job.planProvenance = planProvenance;
+    });
     await queueJobs(items);
     return response.status(202).json({ job: publicJob(items[0]), jobs: items.map(publicJob) });
   } catch (error) { return response.status(400).json({ error: error.message || '无法创建生成任务。' }); }

@@ -35,6 +35,50 @@ const comparisonMethods = {
   },
 };
 
+function VisualComparison({ pair, titles, disabled, onUpdate }) {
+  const [running, setRunning] = useState(false);
+  const [error, setError] = useState('');
+  const [latest, setLatest] = useState(null);
+  const data = latest || pair.visuals;
+  async function measure() {
+    setRunning(true);
+    setError('');
+    try {
+      const { visuals } = await jsonRequest(`/api/experiments/${pair.key}/visuals`, { method: 'POST' });
+      setLatest(visuals);
+      void onUpdate();
+    } catch (failure) {
+      setError(failure.message);
+    } finally {
+      setRunning(false);
+    }
+  }
+  return <section className="experiment-visuals" aria-label="原片视觉指标">
+    <div className="diagnostic-title"><h4>原片视觉指标</h4>
+      <button type="button" className="button button-secondary" disabled={running || disabled} onClick={measure}>
+        {running ? '正在逐镜分析…' : data ? '重新汇总' : '分析两版原片'}
+      </button>
+    </div>
+    {running && <p role="status">首次分析需要定位各镜头中的商品。已有的诊断结果直接复用。</p>}
+    {error && <p role="alert">{error}</p>}
+    {data && <div className="experiment-visual-columns">
+      {['baseline', 'audit'].map((arm, index) => {
+        const value = data[arm];
+        return <article key={arm}>
+          <h5>{titles[index]}</h5>
+          <dl className="experiment-metrics">
+            <div><dt>平均商品相似度</dt><dd>{value.mean == null ? '缺少定位' : value.mean.toFixed(3)}</dd></div>
+            <div><dt>低运动采样占比</dt><dd>{value.lowMotion == null ? '缺少采样' : `${(value.lowMotion * 100).toFixed(1)}%`}</dd></div>
+          </dl>
+          <p>商品定位 {value.locatedSamples}/{value.samples} 点 · 低运动 {value.low}/{value.motionSamples} 点</p>
+          <p>已分析 {value.diagnosedClips}/{value.totalClips} 个镜头</p>
+        </article>;
+      })}
+    </div>}
+    <p>统计两版采用的动态原片。相似度仅统计能定位商品的帧，低运动阈值为 1%。两项数值用于辅助复核，画面和叙事效果结合人工盲评判断。</p>
+  </section>;
+}
+
 function clipDetails(clip) {
   return `${clip.version} · ${clip.format || '原画幅'} · ${clip.duration ?? '—'} 秒 · ${clipDate.format(new Date(clip.createdAt))}`;
 }
@@ -322,6 +366,8 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
           </div>
           <SynchronizedComparison key={pair.key} before={pair.baseline.output} after={pair.audit.output}
             beforeLabel={manual ? clipLabel(pair.clips[0]) : beforeTitle} afterLabel={manual ? clipLabel(pair.clips[1]) : afterTitle} />
+          <VisualComparison key={pair.key} pair={pair} disabled={Boolean(busy)} onUpdate={load}
+            titles={manual ? pair.clips.map(clipLabel) : [beforeTitle, afterTitle]} />
           <div className="review-actions">
             <button className="button button-primary" disabled={Boolean(busy)} type="button" onClick={() => makeLink('offline')}><ArrowDownToLine size={16} />{busy === 'offline' ? '正在打包…' : '下载离线盲评包'}</button>
             <button className="button button-secondary" disabled={Boolean(busy)} type="button" onClick={() => makeLink('online')}><ScanEye size={16} />{busy === 'online' ? '准备中…' : '创建盲评链接'}</button>
