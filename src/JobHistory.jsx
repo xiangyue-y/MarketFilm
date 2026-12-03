@@ -18,7 +18,9 @@ function dateLabel(value) {
 
 function HistoryRow({ job, active, onOpen }) {
   const name = job.product?.name || '商品视频';
-  const status = job.status === 'completed' ? '已完成' : job.status === 'failed' ? '失败' : job.message || '进行中';
+  const adoption = job.userRevision?.adoption;
+  const candidate = job.status === 'completed' && adoption === 'candidate' && !job.compositionWarning;
+  const status = candidate ? '待确认' : adoption === 'applied' ? '已采用' : job.status === 'completed' ? '已完成' : job.status === 'failed' ? '失败' : job.message || '进行中';
   const mode = job.mode === 'baseline' ? 'baseline' : 'audit';
   const kind = job.userRevision ? '单镜修改' : job.creativeComparison ? (job.creativeComparison.arm === 'baseline' ? '固定双镜' : '选案版') : mode === 'baseline' ? '单向基线' : '质检闭环';
   const time = new Date(job.createdAt).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
@@ -32,7 +34,7 @@ function HistoryRow({ job, active, onOpen }) {
       <span className="history-metrics"><span><b>{job.attempts?.length || 0}</b> 轮</span><span>{job.elapsedMs ? `耗时 ${clockLabel(job.elapsedMs / 1000)}` : '尚无耗时'}</span></span>
     </button>
     <span className={`history-status ${job.status}`}><i />{status}</span>
-    {job.videoUrl
+    {job.videoUrl && !candidate
       ? <a className="history-download" href={job.videoUrl} download={job.fileName || 'ad-video.mp4'} aria-label={`下载${name}`} title="下载视频"><ArrowDownToLine size={17} /></a>
       : <button className="history-download history-open-action" type="button" onClick={onOpen} aria-label="查看任务详情" title="查看任务详情"><ChevronRight size={17} /></button>}
   </article>;

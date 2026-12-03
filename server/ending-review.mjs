@@ -32,7 +32,7 @@ function normalizeIssues(issues, frames) {
   });
 }
 
-export function applyEndingEvidence(review, endingCheck) {
+export function applyEndingEvidence(review, endingCheck, { requireVisibleAction = false } = {}) {
   const { issues: rawIssues, frames } = review;
   const issues = normalizeIssues(rawIssues, frames);
   const isEndingDefect = Object.hasOwn(labels, endingCheck.state);
@@ -48,14 +48,18 @@ export function applyEndingEvidence(review, endingCheck) {
     return issues.some((issue) => issue.category === category && (combined[field] > 2 || issue.severity === 'major')) ? [] : [field];
   });
   const major = issues.some((issue) => issue.severity === 'major');
+  const actionIncomplete = requireVisibleAction && combined.motionClarityScore < 4;
+  const hasActionEvidence = issues.some((issue) => issue.category === 'motion_clarity');
+  if (requireVisibleAction) combined.motionClarityMinimum = 4;
   const warnings = [];
   if (rawIssues.length > issues.filter((issue) => issue.source === 'whole-shot').length) warnings.push('有问题无法对应到实际抽帧，已忽略。');
   if (unsupported.length) warnings.push('部分低分没有同类的对应证据，不用于选片或触发返工。');
   if (endingCheck.state === 'unclear') warnings.push('商品在结尾的状态未确认，需人工复核。');
   combined.unsupportedScoreFields = unsupported;
-  combined.approved = review.approved && !major && !unsupported.length && endingCheck.state === 'intact';
+  combined.approved = review.approved && !major && !unsupported.length && endingCheck.state === 'intact' && !actionIncomplete;
   if (review.approved && major) warnings.push('模型通过标记与严重问题冲突，已阻止自动通过。');
+  if (actionIncomplete) warnings.push('品牌故事镜头的关键动作须清楚可见，动作清晰度至少为 4 分。');
   if (warnings.length) combined.consistencyWarning = warnings.join('');
-  combined.retrySupported = major || (combined.productIdentityScore < 4 && !unsupported.includes('productIdentityScore'));
+  combined.retrySupported = major || (combined.productIdentityScore < 4 && !unsupported.includes('productIdentityScore')) || (actionIncomplete && hasActionEvidence);
   return combined;
 }

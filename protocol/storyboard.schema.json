@@ -17,7 +17,8 @@
         "objective": { "type": "string", "minLength": 1, "maxLength": 120 },
         "tone": { "type": "string", "minLength": 1, "maxLength": 40 },
         "source_facts": { "type": "array", "items": { "type": "string", "maxLength": 120 }, "maxItems": 8 },
-        "creative_concept": { "type": "string", "minLength": 1, "maxLength": 90 }
+        "creative_concept": { "type": "string", "minLength": 1, "maxLength": 90 },
+        "story_turn": { "type": "string", "minLength": 1, "maxLength": 100 }
       }
     },
     "shots": {
@@ -35,11 +36,14 @@
           "end_seconds": { "type": "number", "minimum": 0.5, "maximum": 30 },
           "label": { "type": "string", "minLength": 1, "maxLength": 24 },
           "kind": { "enum": ["text", "wan"] },
+          "start_frame_asset_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "reference_asset_id": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
           "reference_mode": { "enum": ["scene"] },
+          "camera_transition": { "enum": ["match", "cut"] },
           "copy": { "type": "string", "minLength": 1, "maxLength": 90 },
           "voiceover": { "type": "string", "maxLength": 120 },
           "visual_prompt": { "type": "string", "minLength": 1, "maxLength": 1000 },
+          "sound_prompt": { "type": "string", "maxLength": 240 },
           "purpose": { "type": "string", "minLength": 1, "maxLength": 100 }
         }
       }

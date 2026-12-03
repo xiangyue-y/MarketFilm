@@ -1,3 +1,5 @@
+import { dissolveTimeline } from './edit-transitions.mjs';
+import { applyCaptionEdits, endCardPlacements, finishVersionKey, minimumCaptionSeconds, resolveSoundtrack, sceneSoundCutPoints, soundtrackOptions, transitionOptions } from '../protocol/ad-finish.mjs';
 import crypto from 'node:crypto';
 import { execFile as execFileCallback, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -9,22 +11,27 @@ import multer from 'multer';
 import sharp from 'sharp';
 import WebSocket from 'ws';
 import ffmpegPath from 'ffmpeg-static';
-import { copyNarrationTracks, muxNarration, normalizeSpeech, prepareNarration, previewNarration, validSpeech } from './narration.mjs';
-import { narrationModelId, narrationProvider, narrationStatus, narrationVoice, stopNarration, voicePresets } from './tts.mjs';
+import { copyNarrationTracks, mixSceneAudio, mixSoundtrack, muxNarration, normalizeSpeech, prepareNarration, prepareSceneAudio, previewNarration, validSpeech, writeCaptionTrack } from './narration.mjs';
+import { defaultNarrationVoice, narrationEngine, narrationStatus, stopNarration, voiceInstalled, voicePresets } from './tts.mjs';
 import { createAssetLibrary } from './assets.mjs';
+import { mountImageJobs } from './image-jobs.mjs';
+import { referenceProduct, suggestReferenceProduct } from './asset-brief.mjs';
 import { mountExperiments } from './experiments.mjs';
 import { chooseReviewedAttempt, revisionPolicy } from './shot-selection.mjs';
 import { makeWanReference, referencePolicy } from './wan-reference.mjs';
 import { applyEndingEvidence, inspectEnding } from './ending-review.mjs';
 import { inspectPersistentMatte } from './matte-framing.mjs';
-import { softMattePolicy } from '../protocol/presentation.mjs';
-import { actionCutSeconds, isActionCut, storyboardToScenes } from '../protocol/storyboard.mjs';
+import { actionCutTimeScale, adTitleStyle, fullMotionPolicy, legacyOutputFormat, outputFormats, primaryFormat, primaryOutput, softMattePolicy, titlePolicy, usesRetimedShots } from '../protocol/presentation.mjs';
+import { brandName } from '../protocol/brand.mjs';
+import { actionCutSeconds, adDurations, creativePreviewShots, hasClosingOverlay, isActionCut, isBrandFilm, storyboardToScenes } from '../protocol/storyboard.mjs';
 import { createStoryboardPlanner, normalizeProduct, validateBoard } from './storyboard.mjs';
 import { normalizeProposal, proposeCreatives } from './creative-proposals.mjs';
 import { cleanEnglishPrompt, safeText } from './text.mjs';
 import { plannerConfig, wanConfig } from './model-config.mjs';
 import { createPlannerClient } from './planner.mjs';
 import { h3, makeH3Workflow } from './h3-workflow.mjs';
+import { h3PromptSkill } from './h3-prompt-skills.mjs';
+import { shotReferenceFrames } from '../protocol/shot-revision.mjs';
 import { wan14, makeWan14Workflow } from './wan14-workflow.mjs';
 
 const execFile = promisify(execFileCallback);
@@ -36,10 +43,14 @@ const mediaRoot = path.join(storageRoot, 'media');
 const assetsRoot = path.join(storageRoot, 'assets');
 const evaluationsRoot = path.join(storageRoot, 'evaluations');
 const assets = createAssetLibrary(assetsRoot);
+const pendingAssetBriefs = new Map();
 const sampleImage = path.join(appRoot, 'public', 'product-tumbler.png');
 const wan = wanConfig();
 const wanModel = 'Wan 2.2 TI2V 5B';
-const creativeModel = { 'h3-ref2va': h3, 'wan-i2v-a14b': wan14 }[process.env.CREATIVE_VIDEO_MODEL];
+const videoModels = { 'h3-ref2va': h3, 'wan-i2v-a14b': wan14 };
+const videoModelKey = process.env.CREATIVE_VIDEO_MODEL?.trim() || 'h3-ref2va';
+if (!Object.hasOwn(videoModels, videoModelKey)) throw new Error('CREATIVE_VIDEO_MODEL 必须为 h3-ref2va 或 wan-i2v-a14b。');
+const videoModel = videoModels[videoModelKey];
 const planner = plannerConfig();
 const plannerClient = createPlannerClient(planner);
 const apiPort = Number(process.env.API_PORT || 4188);
@@ -73,8 +84,7 @@ for (const job of jobs.values()) {
 const pendingJobs = [];
 const runningExports = new Set();
 let activeJob = null;
-let serviceState = { status: 'starting', message: '正在连接 Wan / ComfyUI…', gpu: null, error: null };
-let creativeServiceState = serviceState;
+let serviceState = { status: 'starting', message: '正在连接视频生成服务…', gpu: null, error: null };
 let plannerState = { status: 'checking', message: '检查 GPT 接口…', error: null, model: planner.modelId, reasoningEffort: planner.reasoningEffort };
 let plannerBootPromise = null;
 let comfyTunnel = null;
@@ -125,13 +135,13 @@ function startTunnel() {
     '--', wan.sshHost,
   ], { stdio: 'ignore' });
   comfyTunnel.on('error', (error) => {
-    serviceState = { ...serviceState, status: 'error', error: error.message, message: 'SSH 隧道启动失败' };
-    creativeServiceState = serviceState;
+    console.error('视频生成服务连接失败：', error.message);
+    serviceState = { ...serviceState, status: 'error', error: error.message, message: '视频生成服务连接失败，请重试。' };
   });
   comfyTunnel.on('exit', (code) => {
-    if (code !== null && code !== 0 && (serviceState.status === 'ready' || creativeServiceState?.status === 'ready')) {
-      serviceState = { ...serviceState, status: 'error', message: 'SSH 隧道已断开', error: `ssh exit ${code}` };
-      creativeServiceState = serviceState;
+    if (code !== null && code !== 0 && serviceState.status === 'ready') {
+      console.error('视频生成服务连接已断开：', `ssh exit ${code}`);
+      serviceState = { ...serviceState, status: 'error', message: '视频生成服务连接已断开，请重试。', error: `ssh exit ${code}` };
     }
   });
 }
@@ -182,8 +192,7 @@ async function modelStatus(model, connection) {
 }
 
 async function bootComfy() {
-  serviceState = { status: 'starting', message: '正在连接 Wan / ComfyUI…', gpu: null, error: null };
-  creativeServiceState = serviceState;
+  serviceState = { status: 'starting', message: '正在连接视频生成服务…', gpu: null, error: null };
   let gpu = null;
   if (wan.managed && !(await ssh(`curl -fsS --max-time 2 http://127.0.0.1:${wan.remotePort}/system_stats || true`))) {
     gpu = await chooseFreeGpu();
@@ -206,10 +215,7 @@ async function bootComfy() {
       const device = stats.devices?.[0];
       const selected = gpu || (device ? { index: device.index, uuid: 'existing', freeMiB: Math.round(device.vram_free / 1048576), utilization: null } : null);
       const connection = { gpu: selected, comfyVersion: stats.system?.comfyui_version, device: device?.name || 'ComfyUI' };
-      [serviceState, creativeServiceState] = await Promise.all([
-        modelStatus(wanModel, connection),
-        creativeModel ? modelStatus(creativeModel.name, connection) : null,
-      ]);
+      serviceState = await modelStatus(videoModel.name, connection);
       return;
     }
     if (comfyTunnel?.exitCode != null) throw new Error(`SSH 隧道已退出，代码 ${comfyTunnel.exitCode}`);
@@ -221,8 +227,8 @@ async function bootComfy() {
 function startWorkerBoot() {
   if (workerBootPromise) return workerBootPromise;
   workerBootPromise = bootComfy().catch((error) => {
-    serviceState = { status: 'error', message: `ComfyUI 未就绪：${error.message}`, gpu: null, error: error.message };
-    creativeServiceState = serviceState;
+    console.error('视频生成服务未就绪：', error.message);
+    serviceState = { status: 'error', message: '视频生成服务尚未就绪，请重试。', gpu: null, error: error.message };
   }).finally(() => { workerBootPromise = null; });
   return workerBootPromise;
 }
@@ -246,11 +252,20 @@ function queuePlannerStart() {
 
 const quick = process.env.WAN_PRESET === 'quick';
 const profile = quick ? { width: 384, height: 704, frames: 49, steps: 10 } : { width: 576, height: 1024, frames: 73, steps: 14 };
-const outputFormats = {
-  '9:16': { key: '9x16', width: 576, height: 1024 },
-  '1:1': { key: '1x1', width: 768, height: 768 },
-  '16:9': { key: '16x9', width: 1024, height: 576 },
-};
+function readOutputFormat(value = legacyOutputFormat) {
+  if (typeof value !== 'string' || !Object.hasOwn(outputFormats, value)) {
+    throw new Error('画幅比例只支持 16:9、9:16 或 1:1。');
+  }
+  return value;
+}
+
+function generationProfile(base, format) {
+  if (format === legacyOutputFormat) return base;
+  const { width, height } = base;
+  if (format === '16:9') return { ...base, width: height, height: width };
+  const side = Math.round(Math.sqrt(width * height) / 64) * 64;
+  return { ...base, width: side, height: side };
+}
 
 function makeWorkflow({ jobId, uploadedImage, prompt, seed, creativeMotion = false, width = profile.width, height = profile.height, frames = profile.frames, steps = profile.steps }) {
   const positive = creativeMotion ? prompt : `${prompt} Show the specified action clearly from start to finish in one continuous shot. Keep the product recognizable by its original proportions, material, color and visible details as it moves. Keep the action legible in the frame and any camera movement smooth. Do not add text, logos or watermarks.`;
@@ -303,6 +318,10 @@ function logStage(job, stage, message, elapsedMs) {
 
 function publicJob(job) {
   const { referencePath: _privateReferencePath, ...safe } = job;
+  if (safe.narration?.warnings?.length) {
+    safe.narration = { ...safe.narration, warnings: safe.narration.warnings.map((warning) => warning.replaceAll('本机配音', '配音')) };
+  }
+  safe.logs = safe.logs?.map((entry) => entry.stage === 'narration' ? { ...entry, message: entry.message.replaceAll('本机配音', '配音') } : entry);
   return safe;
 }
 
@@ -345,7 +364,7 @@ function subscribeToJob(job, response) {
 async function buildExperimentKey(job) {
   const image = await fs.readFile(job.referencePath);
   const imageHash = crypto.createHash('sha256').update(image).digest('hex');
-  return crypto.createHash('sha256').update(JSON.stringify({ seed: job.seed, profile: job.profile || profile, model: job.model && job.model !== wanModel ? job.model : undefined, storyboard: job.storyboard, imageHash, revisionPolicy: job.revisionPolicy, referencePolicy: job.referencePolicy, product: job.referencePolicy ? job.product : undefined, narration: job.narrationEnabled ? (job.narrationEngine ? `${job.narrationEngine}:${job.narrationVoice}` : job.narrationVoice || 'Tingting') : undefined, renderPolicy: job.renderPolicy })).digest('hex');
+  return crypto.createHash('sha256').update(JSON.stringify({ seed: job.seed, profile: job.profile || profile, model: job.model && job.model !== wanModel ? job.model : undefined, storyboard: job.storyboard, imageHash, motionPolicy: job.motionPolicy, outputFormat: primaryFormat(job) !== legacyOutputFormat ? job.outputFormat : undefined, revisionPolicy: job.revisionPolicy, referencePolicy: job.referencePolicy, product: job.referencePolicy ? job.product : undefined, narration: job.narrationEnabled ? (job.narrationEngine ? `${job.narrationEngine}:${job.narrationVoice}` : job.narrationVoice || 'Tingting') : undefined, renderPolicy: job.renderPolicy, titlePolicy: job.titlePolicy })).digest('hex');
 }
 
 async function uploadToComfy(imagePath, jobId) {
@@ -395,6 +414,87 @@ function wrapText(text, maxChars) {
 
 const limitLines = (lines, maximum) => lines.length <= maximum ? lines : [...lines.slice(0, maximum - 1), `${[...lines[maximum - 1]].slice(0, -1).join('')}…`];
 
+async function createBrandEndCard(product, shot, format, outputPath, placement) {
+  const { width, height } = format;
+  const accent = adTitleStyle('cta', product.tone).accent;
+  const unit = Math.min(width, height);
+  const name = safeText(product.name, 48);
+  const benefit = safeText(product.benefit, 90);
+  const action = safeText(shot.copy, 90);
+  const fit = (text, size, area) => Math.max(1, Math.min(unit * size, width * area / Math.max(1, [...text].length)));
+  const center = width * ({ left: 0.24, center: 0.5, right: 0.76 })[placement];
+  const area = placement === 'center' ? 0.81 : 0.39;
+  const nameSize = fit(name, 0.08, area);
+  const actionSize = fit(action, 0.038, area * 0.79);
+  const benefitSize = fit(benefit, 0.035, area);
+  const actionY = height - unit * 0.114;
+  const nameY = actionY - unit * 0.152;
+  const buttonWidth = Math.min(width * area, Math.max(unit * 0.24, actionSize * [...action].length + unit * 0.112));
+  const buttonHeight = unit * 0.082;
+  const svg = Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="shade" x2="0" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#121915" stop-opacity="0"/><stop offset="0.57" stop-color="#121915" stop-opacity="0.69"/><stop offset="1" stop-color="#121915" stop-opacity="0.91"/>
+    </linearGradient></defs>
+    <rect y="${nameY - unit * 0.25}" width="${width}" height="${height - nameY + unit * 0.25}" fill="url(#shade)"/>
+    <rect x="${center - unit * 0.033}" y="${nameY - nameSize * 1.23}" width="${unit * 0.066}" height="${unit * 0.006}" rx="2" fill="${accent}"/>
+    <g font-family="PingFang SC, Noto Sans CJK SC, sans-serif" text-anchor="middle">
+      <text x="${center}" y="${nameY}" fill="white" font-size="${nameSize}" font-weight="700">${escapeXml(name)}</text>
+      <text x="${center}" y="${nameY + unit * 0.063}" fill="#f7f8f5" font-size="${benefitSize}">${escapeXml(benefit)}</text>
+      <rect x="${center - buttonWidth / 2}" y="${actionY - buttonHeight / 2}" width="${buttonWidth}" height="${buttonHeight}" rx="${buttonHeight / 2}" fill="${accent}"/>
+      <text x="${center}" y="${actionY + actionSize * 0.31}" fill="#23261f" font-size="${actionSize}" font-weight="650">${escapeXml(action)}</text>
+    </g>
+  </svg>`);
+  await sharp(svg).png().toFile(outputPath);
+}
+
+async function createMotionCaption(text, format, accent, outputPath, top) {
+  const { width, height } = format;
+  const size = Math.round(Math.min(width, height) * 0.047);
+  const lineHeight = Math.round(size * 1.32);
+  const lines = wrapText(text, Math.floor(width * 0.82 / size));
+  const boxWidth = Math.min(width * 0.91, Math.max(...lines.map((line) => [...line].length)) * size + size * 1.35);
+  const boxHeight = lines.length * lineHeight + size * 0.7;
+  const boxY = top ? height * 0.11 : height * 0.915 - boxHeight;
+  const tspans = lines.map((line, index) =>
+    `<tspan x="${width / 2}" y="${boxY + size * 1.28 + index * lineHeight}">${escapeXml(line)}</tspan>`).join('');
+  const svg = Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    <rect x="${(width - boxWidth) / 2}" y="${boxY}" width="${boxWidth}" height="${boxHeight}" rx="${size * 0.36}" fill="#13191c" fill-opacity="0.85"/>
+    <text font-family="PingFang SC, Noto Sans CJK SC, sans-serif" text-anchor="middle" font-size="${size}" font-weight="650" fill="${accent}">${tspans}</text>
+  </svg>`);
+  await sharp(svg).png().toFile(outputPath);
+}
+
+async function createAdTitle(product, shot, format, outputPath) {
+  const { width, height } = format;
+  const { bottom, size, align, accent } = adTitleStyle(shot.id, product.tone);
+  const padding = Math.round(width * 0.085);
+  const titleWidth = width - padding * 2;
+  const text = safeText(shot.copy, 90);
+  const showName = shot.id === 'cta';
+  const fontSize = Math.floor(Math.min(width * size / 100, height * (showName ? 0.046 : 0.082), titleWidth / Math.max(1, Math.ceil([...text].length / 3))));
+  const lineHeight = Math.round(fontSize * 1.22);
+  const lines = wrapText(text, Math.max(1, Math.floor(titleWidth / fontSize)));
+  const name = safeText(product.name, 48);
+  const nameSize = Math.floor(Math.min(Math.min(width, height) * 0.082, titleWidth / Math.max(1, [...name].length)));
+  const titleY = Math.round(height * (1 - bottom / 100)) - (lines.length - 1) * lineHeight;
+  const x = align === 'start' ? padding : align === 'end' ? width - padding : width / 2;
+  const lineWidth = Math.round(width * 0.09);
+  const lineX = align === 'start' ? x : align === 'end' ? x - lineWidth : x - lineWidth / 2;
+  const nameY = titleY - fontSize * 1.4;
+  const markY = showName ? nameY - nameSize * 1.2 : titleY - fontSize * 1.3;
+  const title = lines.map((line, index) => `<tspan x="${x}" dy="${index ? lineHeight : 0}">${escapeXml(line)}</tspan>`).join('');
+  const svg = Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+    <defs><linearGradient id="shade" x2="0%" y2="100%"><stop offset="0" stop-color="#101510" stop-opacity="0"/><stop offset=".65" stop-color="#101510" stop-opacity=".63"/><stop offset="1" stop-color="#101510" stop-opacity=".82"/></linearGradient></defs>
+    <rect y="${Math.max(0, markY - height * 0.22)}" width="${width}" height="${height - Math.max(0, markY - height * 0.22)}" fill="url(#shade)"/>
+    <rect x="${lineX}" y="${markY}" width="${lineWidth}" height="${Math.max(2, Math.round(fontSize * 0.08))}" rx="2" fill="${accent}"/>
+    <g font-family="PingFang SC, Noto Sans CJK SC, sans-serif" text-anchor="${align === 'center' ? 'middle' : align}">
+      ${showName ? `<text x="${x}" y="${nameY}" fill="white" font-size="${nameSize}" font-weight="700">${escapeXml(name)}</text>` : ''}
+      <text x="${x}" y="${titleY}" fill="${showName ? accent : 'white'}" font-size="${fontSize}" font-weight="${showName ? 500 : 700}">${title}</text>
+    </g>
+  </svg>`);
+  await sharp(svg).png().toFile(outputPath);
+}
+
 async function createCard(imagePath, product, kind, outputPath, shot, format) {
   const { width, height } = format;
   const name = safeText(product.name, 20) || '产品短片';
@@ -435,7 +535,7 @@ async function createCard(imagePath, product, kind, outputPath, shot, format) {
   const svg = Buffer.from(`<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" xmlns="http://www.w3.org/2000/svg">
     <defs><linearGradient id="shade" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#081610" stop-opacity=".02"/><stop offset=".4" stop-color="#081610" stop-opacity=".06"/><stop offset="1" stop-color="#081610" stop-opacity=".79"/></linearGradient></defs>
     <rect width="${width}" height="${height}" fill="url(#shade)"/>
-    <text x="${padding}" y="${Math.round(72 * scale)}" fill="#ffffff" font-family="Arial, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="${Math.round(17 * scale)}" font-weight="700">MARKET FILM</text>
+    <text x="${padding}" y="${Math.round(72 * scale)}" fill="#ffffff" font-family="PingFang SC, Noto Sans CJK SC, sans-serif" font-size="${Math.round(17 * scale)}" font-weight="700">${escapeXml(brandName)}</text>
     <rect x="${padding}" y="${titleY - Math.round(47 * scale)}" width="${Math.round(42 * scale)}" height="${Math.round(4 * scale)}" rx="2" fill="#bbf08e"/>
     <text x="${padding}" y="${titleY}" fill="#ffffff" font-family="Arial, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="${headlineSize}" font-weight="700">${headlineText}</text>
     <text x="${padding}" y="${sublineY}" fill="#e7eee7" font-family="Arial, PingFang SC, Noto Sans CJK SC, sans-serif" font-size="${Math.round(21 * scale)}">${sublineText}</text>
@@ -473,48 +573,61 @@ function runFfmpeg(args) {
   });
 }
 
-async function composeAd(job, selectedAttempts, imagePath, finalPath, format = outputFormats['9:16'], primary = null, softenMatte = job.renderPolicy === softMattePolicy) {
+async function composeAd(job, selectedAttempts, imagePath, finalPath, format, primary = null, softenMatte = job.renderPolicy === softMattePolicy, finish = null) {
   const temp = await fs.mkdtemp(path.join(storageRoot, 'render-'));
   try {
     const selectedByShot = new Map(selectedAttempts.map((attempt) => [attempt.shotId, attempt]));
     const segments = [];
     const stillTasks = [];
-    const actionCut = isActionCut(job.storyboard);
-    const cta = actionCut ? job.storyboard.shots.at(-1) : null;
+    const closingOverlay = hasClosingOverlay(job.storyboard);
+    const fullMotion = usesRetimedShots(job);
+    const styledTitles = job.titlePolicy === titlePolicy || Boolean(finish);
+    const cta = closingOverlay ? job.storyboard.shots.at(-1) : null;
+    const renderTitle = (shot, legacyKind, outputPath) => {
+      if (finish && shot.id === 'cta') return createBrandEndCard(job.product, shot, format, outputPath, finish.placement);
+      return styledTitles ? createAdTitle(job.product, shot, format, outputPath)
+        : createCard(imagePath, job.product, legacyKind, outputPath, shot, format);
+    };
     let detailIndex = 0;
     for (const shot of job.storyboard.shots) {
       const duration = shot.end_seconds - shot.start_seconds;
-      if (actionCut && shot.id === 'cta') continue;
+      if (closingOverlay && shot.id === 'cta') continue;
       if (shot.kind === 'text') {
         const image = path.join(temp, `${shot.id}.png`);
-        stillTasks.push(createCard(imagePath, job.product, shot.id, image, shot, format));
-        segments.push({ type: 'still', shotId: shot.id, duration, image, overlay: false });
+        let overlay;
+        if (styledTitles) {
+          overlay = path.join(temp, `${shot.id}-overlay.png`);
+          stillTasks.push(createAspectImage(imagePath, format.width, format.height).then((content) => fs.writeFile(image, content)));
+          stillTasks.push(renderTitle(shot, shot.id, overlay));
+        } else stillTasks.push(createCard(imagePath, job.product, shot.id, image, shot, format));
+        segments.push({ type: 'still', shotId: shot.id, duration, image, overlay });
         continue;
       }
       const attempt = selectedByShot.get(shot.id);
       if (!attempt?.videoUrl) throw new Error(`镜头「${shot.label}」缺少已生成的视频。`);
       const rawPath = path.join(mediaRoot, path.basename(attempt.videoUrl));
       const overlay = path.join(temp, `${shot.id}-overlay.png`);
-      if (actionCut) {
+      if (fullMotion) {
         const segment = { type: 'video', shotId: shot.id, duration, rawPath, overlay };
-        stillTasks.push(createCard(imagePath, job.product, 'action-copy', overlay, shot, format));
-        if (shot.id === 'detail') {
+        if (job.storyboard.campaign.story_turn || isBrandFilm(job.storyboard)) segment.overlay = null;
+        else stillTasks.push(renderTitle(shot, 'action-copy', overlay));
+        if (cta && shot.id === 'detail') {
           segment.ctaOffset = duration;
           segment.duration = cta.end_seconds - shot.start_seconds;
           segment.ctaOverlay = path.join(temp, 'cta-overlay.png');
-          stillTasks.push(createCard(imagePath, job.product, 'action-cta', segment.ctaOverlay, cta, format));
+          stillTasks.push(renderTitle(cta, 'action-cta', segment.ctaOverlay));
         }
         segments.push(segment);
         continue;
       }
-      stillTasks.push(createCard(imagePath, job.product, 'overlay', overlay, shot, format));
+      stillTasks.push(renderTitle(shot, 'overlay', overlay));
       const rawSeconds = Math.min(duration, job.profile.frames / 24);
       segments.push({ type: 'video', shotId: shot.id, duration: rawSeconds, rawPath, overlay });
       const detailSeconds = duration - rawSeconds;
       if (detailSeconds > 0.02) {
         const image = path.join(temp, `detail-${detailIndex}.png`);
         stillTasks.push(createDetailFrame(imagePath, [1.12, 1.28][detailIndex % 2], image, format));
-        segments.push({ type: 'still', shotId: shot.id, duration: detailSeconds, image, overlay });
+        segments.push({ type: 'still', shotId: shot.id, duration: detailSeconds, image, overlay, continued: true });
         detailIndex += 1;
       }
     }
@@ -538,34 +651,48 @@ async function composeAd(job, selectedAttempts, imagePath, finalPath, format = o
     const centerCrop = "x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'";
     const { width, height } = format;
     const zoom = (expression) => `zoompan=z='${expression}':${centerCrop}:d=1:s=${width}x${height}:fps=24`;
+    function overlayTitle(input, overlayInput, output, start = 0, end, animate = true) {
+      const limits = end != null ? `:enable='lt(t,${end})'` : start ? `:enable='gte(t,${start})'` : '';
+      const moving = styledTitles && animate;
+      const overlay = moving ? `${output}title` : `${overlayInput}:v`;
+      const offset = moving ? `'max(0,1-(t-${start})/0.28)*${Math.round(height * 0.018)}'` : '0';
+      if (moving) filters.push(`[${overlayInput}:v]format=yuva420p,fade=t=in:st=${start}:d=0.28:alpha=1[${overlay}]`);
+      filters.push(`[${input}][${overlay}]overlay=0:${offset}:shortest=1${limits},format=yuv420p[${output}]`);
+    }
     for (const [index, segment] of segments.entries()) {
       const label = `segment${index}`;
       const expression = index % 2 === 0 ? `min(1+0.001*on,1.045)` : `max(1.045-0.001*on,1)`;
       if (segment.type === 'video') {
         const videoInput = inputIndex++;
         inputArgs.push('-i', segment.rawPath);
-        const overlayInput = inputIndex++;
-        inputArgs.push('-loop', '1', '-framerate', '24', '-t', String(segment.duration), '-i', segment.overlay);
+        const overlayInput = segment.overlay ? inputIndex++ : null;
+        if (overlayInput != null) inputArgs.push('-loop', '1', '-framerate', '24', '-t', String(segment.duration), '-i', segment.overlay);
         const { crop } = segment;
         const cropFilter = crop ? `crop=${crop.width}:${crop.height}:${crop.left}:${crop.top},setsar=1,` : '';
-        if (actionCut) {
-          const sourceFps = job.profile.fps || 24;
-          const scaleTime = (segment.duration - 1 / 24) * sourceFps / (job.profile.frames - 1);
+        if (fullMotion) {
+          const scaleTime = actionCutTimeScale(segment.duration, job.profile);
+          segment.speed = 1 / scaleTime;
           const retime = `settb=AVTB,setpts=${scaleTime}*(PTS-STARTPTS),`;
-          filters.push(`[${videoInput}:v]${cropFilter}${retime}scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x141a17,setsar=1,fps=24,trim=duration=${segment.duration},setpts=PTS-STARTPTS[${label}base]`);
+          const source = crop || job.profile;
+          const ratioDifference = Math.abs(Math.log((source.width / source.height) / (width / height)));
+          const framing = ratioDifference < 0.04
+            ? `scale=${width}:${height}:force_original_aspect_ratio=increase:force_divisible_by=2,crop=${width}:${height}`
+            : `scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:color=0x141a17`;
+          filters.push(`[${videoInput}:v]${cropFilter}${retime}${framing},setsar=1,fps=24,trim=duration=${segment.duration},setpts=PTS-STARTPTS[${label}base]`);
           if (segment.ctaOverlay) {
             const ctaInput = inputIndex++;
             inputArgs.push('-loop', '1', '-framerate', '24', '-t', String(segment.duration), '-i', segment.ctaOverlay);
-            filters.push(`[${label}base][${overlayInput}:v]overlay=0:0:shortest=1:enable='lt(t,${segment.ctaOffset})'[${label}detail];[${label}detail][${ctaInput}:v]overlay=0:0:shortest=1:enable='gte(t,${segment.ctaOffset})',format=yuv420p[${label}]`);
-          } else {
-            filters.push(`[${label}base][${overlayInput}:v]overlay=0:0:shortest=1,format=yuv420p[${label}]`);
-          }
+            if (overlayInput != null) overlayTitle(`${label}base`, overlayInput, `${label}detail`, 0, segment.ctaOffset);
+            overlayTitle(overlayInput == null ? `${label}base` : `${label}detail`, ctaInput, label, segment.ctaOffset);
+          } else if (overlayInput != null) {
+            overlayTitle(`${label}base`, overlayInput, label);
+          } else filters.push(`[${label}base]null[${label}]`);
           outputLabels.push(`[${label}]`);
           continue;
         }
         const backgroundFilter = crop ? 'boxblur=30:12,eq=brightness=-0.22' : 'boxblur=24:12,eq=brightness=-0.32';
         filters.push(`[${videoInput}:v]${cropFilter}deshake=rx=16:ry=16:edge=mirror,split=2[${label}bgsrc][${label}fgsrc];[${label}bgsrc]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},${backgroundFilter}[${label}bg];[${label}fgsrc]scale=${width}:${height}:force_original_aspect_ratio=decrease:force_divisible_by=2[${label}fg];[${label}bg][${label}fg]overlay=(W-w)/2:(H-h)/2,${format.key === '9x16' && !crop ? `${zoom('min(1+0.0012*on,1.06)')},` : ''}trim=duration=${segment.duration},setsar=1,setpts=PTS-STARTPTS,format=yuv420p[${label}base]`);
-        filters.push(`[${label}base][${overlayInput}:v]overlay=0:0:shortest=1,format=yuv420p[${label}]`);
+        overlayTitle(`${label}base`, overlayInput, label);
       } else {
         const stillInput = inputIndex++;
         inputArgs.push('-loop', '1', '-framerate', '24', '-t', String(segment.duration), '-i', segment.image);
@@ -573,44 +700,115 @@ async function composeAd(job, selectedAttempts, imagePath, finalPath, format = o
         if (segment.overlay) {
           const overlayInput = inputIndex++;
           inputArgs.push('-loop', '1', '-framerate', '24', '-t', String(segment.duration), '-i', segment.overlay);
-          filters.push(`[${label}base][${overlayInput}:v]overlay=0:0:shortest=1,format=yuv420p[${label}]`);
+          overlayTitle(`${label}base`, overlayInput, label, 0, undefined, !segment.continued);
         } else filters.push(`[${label}base]null[${label}]`);
       }
       outputLabels.push(`[${label}]`);
     }
-    filters.push(`${outputLabels.join('')}concat=n=${outputLabels.length}:v=1:a=0[outv]`);
+    if (finish?.transition === 'dissolve') dissolveTimeline(filters, outputLabels, segments);
+    else filters.push(`${outputLabels.join('')}concat=n=${outputLabels.length}:v=1:a=0[montage]`);
+    let montage = 'montage';
+    if (finish?.captionMotion) {
+      const accent = adTitleStyle('cta', job.product.tone).accent;
+      const duration = job.storyboard.shots.at(-1).end_seconds;
+      for (const [index, cue] of finish.captions.entries()) {
+        const text = normalizeSpeech(cue.text);
+        const start = Math.max(0, cue.start);
+        const end = Math.min(duration, cue.end);
+        if (!text || !Number.isFinite(start) || !Number.isFinite(end) || end - start < 1 / 24) continue;
+        const filename = path.join(temp, `caption-${index}.png`);
+        const overCard = job.storyboard.shots.some((shot) =>
+          shot.kind === 'text' && shot.start_seconds < end && shot.end_seconds > start);
+        await createMotionCaption(text, format, accent, filename, overCard);
+        const length = end - start;
+        const fade = Math.min(0.14, length / 4);
+        const overlay = 'caption' + index;
+        const result = 'captioned' + index;
+        inputArgs.push('-loop', '1', '-framerate', '24', '-t', String(length + 1 / 24), '-i', filename);
+        filters.push(`[${inputIndex++}:v]format=yuva420p,fade=t=in:d=${fade}:alpha=1,fade=t=out:st=${length - fade}:d=${fade}:alpha=1,setpts=PTS+${start}/TB[${overlay}]`);
+        filters.push(`[${montage}][${overlay}]overlay=x=0:y='max(0,1-(t-${start})/0.18)*${Math.round(height * 0.015)}':eof_action=pass:enable='gte(t,${start})*lt(t,${end})',format=yuv420p[${result}]`);
+        montage = result;
+      }
+    }
+    filters.push(`[${montage}]null[outv]`);
 
     let narration;
     if (!primary && job.narrationEnabled) {
       updateJob(job, { stage: 'narration', message: '正在生成中文旁白并对齐字幕…' });
       const started = Date.now();
-      narration = await prepareNarration(job.storyboard.shots, temp, { voice: job.narrationEngine ? job.narrationVoice : narrationVoice }).catch((error) => {
+      narration = await prepareNarration(job.storyboard.shots, temp, { voice: job.narrationEngine ? job.narrationVoice : defaultNarrationVoice() }).catch((error) => {
         console.error('旁白处理失败：', error.message);
         return { warnings: ['旁白与字幕处理失败；已继续合成视频。'], cues: [] };
       });
-      logStage(job, 'narration', narration.audioPath ? '中文旁白与字幕已就绪' : '未生成旁白', Date.now() - started);
+      const spokenCount = narration.cues.filter((cue) => cue.spoken).length;
+      const narrationMessage = narration.audioPath && spokenCount === narration.cues.length ? '中文旁白与字幕已就绪'
+        : narration.audioPath ? `已配音 ${spokenCount}/${narration.cues.length} 段，其余保留字幕` : '未生成旁白';
+      logStage(job, 'narration', narrationMessage, Date.now() - started);
       narration.warnings.forEach((warning) => logStage(job, 'narration', warning));
       updateJob(job, { stage: 'composition', progress: 97, message: '正在合成广告成片…' });
     }
     const trackArgs = [];
     let trackInputIndex = inputIndex;
-    if (primary) {
-      inputArgs.push('-i', path.join(mediaRoot, path.basename(primary.videoUrl)));
-      trackArgs.push('-map', `${trackInputIndex}:a?`, '-map', `${trackInputIndex}:s?`, '-c:a', 'copy', '-c:s', 'copy');
+    let ambiencePath;
+    let audioPath = narration?.audioPath;
+    if (!primary && job.model === h3.name && job.storyboard.campaign.story_turn) {
+      try {
+        ambiencePath = await prepareSceneAudio(segments, temp);
+        if (ambiencePath) audioPath = await mixSceneAudio(ambiencePath, audioPath, temp);
+        logStage(job, 'ffmpeg', ambiencePath ? '已合成现场声' : '模型未输出现场声');
+      } catch (error) {
+        ambiencePath = null;
+        logStage(job, 'ffmpeg', `现场声合成失败：${error.message.split('\n').at(-2) || error.message}`);
+      }
     }
-    if (narration?.audioPath) {
-      inputArgs.push('-i', narration.audioPath);
+    if (primary) {
+      const source = path.join(mediaRoot, path.basename(primary.videoUrl));
+      inputArgs.push('-i', source);
+      const sourceIndex = trackInputIndex++;
+      if (!finish?.captionMotion && !finish?.captionEdited) trackArgs.push('-map', `${sourceIndex}:s?`, '-c:s', 'copy');
+      const music = finish?.soundtrack && finish.soundtrack !== 'none'
+        ? path.join(appRoot, 'public', 'soundtracks', `${finish.soundtrack}.mp3`) : null;
+      if (music || finish?.audioCuts?.length) {
+        audioPath = await mixSoundtrack(source, music, finish.cues, job.duration, temp, finish.audioCuts);
+      } else {
+        trackArgs.push('-map', `${sourceIndex}:a?`, '-c:a', 'copy');
+      }
+    }
+    if (audioPath) {
+      inputArgs.push('-i', audioPath);
       trackArgs.push('-map', `${trackInputIndex++}:a`, '-c:a', 'aac', '-b:a', '96k', '-metadata:s:a:0', 'language=zho');
     }
-    if (narration?.captionPath) {
-      inputArgs.push('-i', narration.captionPath);
+    let finishedCaptionPath;
+    if (finish?.captionEdited) {
+      finishedCaptionPath = path.join(temp, 'edited-captions.vtt');
+      await writeCaptionTrack(finishedCaptionPath, finish.captions);
+    }
+    const captionPath = narration?.captionPath || (!finish?.captionMotion && finishedCaptionPath);
+    if (captionPath) {
+      inputArgs.push('-i', captionPath);
       trackArgs.push('-map', `${trackInputIndex}:s`, '-c:s', 'mov_text', '-metadata:s:s:0', 'language=zho', '-disposition:s:0', '0');
     }
     const started = Date.now();
     const tempVideo = path.join(temp, 'output.mp4');
     await runFfmpeg(['-y', ...inputArgs, '-filter_complex', filters.join(';'), '-map', '[outv]', ...trackArgs, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', tempVideo]);
+    if (ambiencePath) {
+      const name = `${job.id}-ambience.wav`;
+      await fs.rename(ambiencePath, path.join(mediaRoot, name));
+      framingInfo.ambienceUrl = `/media/${name}`;
+    }
     await fs.rename(tempVideo, finalPath);
-    if (primary) return { ...framingInfo, captionsUrl: primary.captionsUrl, renderMs: Date.now() - started };
+    if (primary) {
+      let subtitleFileUrl;
+      if (finishedCaptionPath) {
+        const name = `${path.basename(finalPath, '.mp4')}.vtt`;
+        await fs.rename(finishedCaptionPath, path.join(mediaRoot, name));
+        subtitleFileUrl = `/media/${name}`;
+      }
+      return {
+        ...framingInfo, captionsUrl: finish?.captionMotion ? null : subtitleFileUrl || primary.captionsUrl,
+        ...(subtitleFileUrl && { subtitleFileUrl }), renderMs: Date.now() - started,
+      };
+    }
     if (job.conditioning?.padded && framingInfo.framing) {
       const count = framingInfo.framing.filter((entry) => entry.crop).length;
       logStage(job, 'ffmpeg', count ? `已柔化 ${count}/${framingInfo.framing.length} 个动态镜头的纯色补边` : '未确认纯色边缘，保留原片全幅', framingInfo.framingMs);
@@ -627,12 +825,6 @@ async function composeAd(job, selectedAttempts, imagePath, finalPath, format = o
   } finally {
     await fs.rm(temp, { recursive: true, force: true });
   }
-}
-
-function primaryOutput(job) {
-  return job.outputs?.['9:16'] || (job.videoUrl && !job.compositionWarning && (!job.outputFormat || job.outputFormat === '9:16') ? {
-    format: '9:16', width: 576, height: 1024, videoUrl: job.videoUrl, fileName: job.fileName, captionsUrl: job.captionsUrl,
-  } : null);
 }
 
 async function waitForGeneration(job, workflow, clientId, from, to, shotMessage) {
@@ -668,7 +860,7 @@ async function waitForGeneration(job, workflow, clientId, from, to, shotMessage)
     const body = await response.json();
     if (!response.ok || !body.prompt_id) throw new Error(`ComfyUI 拒绝了工作流：${JSON.stringify(body)}`);
     promptId = body.prompt_id;
-    updateJob(job, { comfyPromptId: promptId, status: 'generating', stage: 'video_generation', progress: Math.max(from, job.progress), message: '工作流已排队，等待 GPU…' });
+    updateJob(job, { comfyPromptId: promptId, status: 'generating', stage: 'video_generation', progress: Math.max(from, job.progress), message: '镜头已排队，等待生成…' });
 
     const deadline = Date.now() + 30 * 60 * 1000;
     while (Date.now() < deadline) {
@@ -698,7 +890,7 @@ async function processJob(job) {
   if (!job.storyboard) {
     updateJob(job, { status: 'preparing', stage: 'planning', message: '正在规划商品分镜…' });
     const planStarted = Date.now();
-    const result = await planStoryboard(job.product, job.strategy, job.requestedDuration, job.referencePath, job.model === h3.name);
+    const result = await planStoryboard(job.product, job.strategy, job.requestedDuration, job.referencePath, job.model === h3.name, undefined, !job.creativeComparison, primaryFormat(job));
     if (job.creativeComparison && (result.source !== 'gpt' || result.visualFallbackShots?.length)) {
       throw new Error('固定双镜组的 GPT 分镜生成失败。');
     }
@@ -718,11 +910,10 @@ async function processJob(job) {
     await updateJob(job, { userRevision: { ...revision, revisedPrompt: shot.visual_prompt } });
     logStage(job, 'gpt_revision', '人工返工指令已更新，只重新生成指定镜头', Date.now() - rewriteStarted);
   }
-  updateJob(job, { status: 'preparing', stage: 'worker', progress: 4, message: '等待 Wan 生成服务就绪…' });
-  const configuredStatus = () => creativeModel && creativeModel.name === job.model ? creativeServiceState : serviceState;
-  if (configuredStatus().status !== 'ready') await startWorkerBoot();
-  if ((usesH3 || usesWan14) && creativeModel?.name !== job.model) await checkModel(job.model);
-  else if (configuredStatus().status !== 'ready') throw new Error(configuredStatus().error || '视频生成服务尚未就绪。');
+  updateJob(job, { status: 'preparing', stage: 'worker', progress: 4, message: '等待视频生成服务就绪…' });
+  if (serviceState.status !== 'ready') await startWorkerBoot();
+  if (job.model !== videoModel.name) await checkModel(job.model);
+  else if (serviceState.status !== 'ready') throw new Error(serviceState.message);
   const imagePath = job.referencePath;
   const referenceStarted = Date.now();
   let framedPath = usesH3 ? imagePath : revision && job.conditioning?.url ? path.join(mediaRoot, path.basename(job.conditioning.url)) : null;
@@ -734,13 +925,14 @@ async function processJob(job) {
     const { top, bottom, left, right } = alignment;
     const padded = Boolean(top || bottom || left || right);
     updateJob(job, { conditioning: { ...alignment, padded, url: `/media/${referenceName}` }, message: padded ? '已补边保留完整参考图，正在上传…' : '参考图画幅匹配，正在上传…' });
-    logStage(job, 'system', padded ? '参考图已适配竖屏，完整保留原图范围' : '参考图与生成画幅一致，无需补边', Date.now() - referenceStarted);
+    logStage(job, 'system', padded ? '参考图已按当前画幅补边，完整保留原图范围' : '参考图与生成画幅一致，无需补边', Date.now() - referenceStarted);
   } else if (!usesH3) {
     logStage(job, 'system', '沿用原版 Wan 参考帧', Date.now() - referenceStarted);
   }
   const uploaded = await uploadToComfy(framedPath, job.id);
   updateJob(job, { status: 'preparing', stage: 'workflow', progress: 10, message: '商品素材已上传，正在准备生成工作流…' });
   const videoShots = job.storyboard.shots.filter((shot) => shot.kind === 'wan');
+  const brandStory = usesH3 && Boolean(job.storyboard.campaign.story_turn);
   const selectedShots = [];
   const retryFailures = [];
   const maxAttempts = revision || job.mode === 'baseline' ? 1 : 2;
@@ -775,6 +967,51 @@ async function processJob(job) {
       logStage(job, 'system', '商品特写使用独立参考图');
     }
     let prompt = shot.visual_prompt;
+    let continuityPath;
+    let continuityImage;
+    let continuity;
+    const frameGuides = revision?.frameGuides;
+    const storyboardGuide = shot.start_frame_asset_id && !frameGuides?.first ? {
+      assetId: shot.start_frame_asset_id, url: `/api/assets/${shot.start_frame_asset_id}/image`,
+    } : null;
+    const startGuidePath = storyboardGuide && assets.imagePath(storyboardGuide.assetId);
+    let firstFrame;
+    let lastFrame;
+    const previous = brandStory && selectedShots.at(-1);
+    if (previous) {
+      const previousAttempt = job.attempts.find((attempt) => attempt.number === previous.attemptNumber);
+      const matchCamera = shot.camera_transition !== 'cut';
+      const appearanceReference = !matchCamera && isBrandFilm(job.storyboard);
+      const review = previousAttempt?.review;
+      const selectedFrame = appearanceReference && review?.continuityFrameIndex != null
+        ? review.frames?.[review.continuityFrameIndex] : null;
+      const frame = selectedFrame || review?.frames?.at(-2);
+      const anchorName = `${job.id}-${shot.id}-prior-frame.jpg`;
+      continuityPath = path.join(mediaRoot, anchorName);
+      const previousPath = path.join(mediaRoot, path.basename(previous.videoUrl));
+      const anchorTime = frame?.time ?? (job.profile.frames / (job.profile.fps || 24)) * 0.75;
+      await runFfmpeg(['-y', '-ss', String(anchorTime), '-i', previousPath, '-frames:v', '1', '-vf', 'scale=480:-2', '-q:v', '3', continuityPath]);
+      if ((matchCamera || appearanceReference) && !frameGuides?.first && !storyboardGuide) {
+        continuityImage = await uploadToComfy(continuityPath, `${job.id}-${shot.id}-prior-frame`);
+      }
+      continuity = {
+        shotId: previous.shotId, time: anchorTime, url: `/media/${anchorName}`,
+        usedForGeneration: Boolean(continuityImage),
+        ...(continuityImage && appearanceReference && { purpose: 'appearance' }),
+      };
+      const direction = frameGuides?.first || storyboardGuide ? '按选定起始帧衔接' : matchCamera ? '延续上一镜机位'
+        : appearanceReference ? '切换机位，参考上一镜的人物与服装' : '切换机位，质检时对照上一镜';
+      logStage(job, 'wan', `「${shot.label}」${direction}`);
+    }
+    if (startGuidePath) {
+      firstFrame = await uploadToComfy(startGuidePath, `${job.id}-${shot.id}-storyboard-start`);
+      logStage(job, 'wan', `「${shot.label}」以确认的分镜首帧起拍`);
+    }
+    if (frameGuides) {
+      if (frameGuides.first) firstFrame = await uploadToComfy(path.join(mediaRoot, frameGuides.first.url.slice('/media/'.length)), `${job.id}-first-frame`);
+      if (frameGuides.last) lastFrame = await uploadToComfy(path.join(mediaRoot, frameGuides.last.url.slice('/media/'.length)), `${job.id}-last-frame`);
+      logStage(job, 'wan', `「${shot.label}」已载入${firstFrame && lastFrame ? '起始帧和目标尾帧' : firstFrame ? '起始帧' : '目标尾帧'}`);
+    }
     let selected;
     let decision;
     for (let shotAttempt = 1; shotAttempt <= maxAttempts; shotAttempt += 1) {
@@ -783,6 +1020,8 @@ async function processJob(job) {
       const videoUrl = `/media/${key}.mp4`;
       const rawPath = path.join(mediaRoot, `${key}.mp4`);
       const attempt = { number, shotId: shot.id, shotOrder: shot.order, shotLabel: shot.label, shotAttempt, prompt, seed: ((job.seed + shot.order * 104729) % 2_147_483_646) + 1 };
+      if (continuity) attempt.continuity = continuity;
+      if (storyboardGuide) attempt.startGuide = storyboardGuide;
       job.attempts.push(attempt);
       const attemptStart = shotStart + (shotWidth * (shotAttempt - 1)) / maxAttempts;
       const attemptEnd = shotStart + (shotWidth * shotAttempt) / maxAttempts;
@@ -792,7 +1031,7 @@ async function processJob(job) {
       const begin = Date.now();
       try {
         const buildWorkflow = usesH3 ? makeH3Workflow : usesWan14 ? makeWan14Workflow : makeWorkflow;
-        const workflow = buildWorkflow({ ...job.profile, jobId: key, uploadedImage: shotUpload, prompt, seed: attempt.seed, creativeMotion: isActionCut(job.storyboard), textEncoder: wan.textEncoder });
+        const workflow = buildWorkflow({ ...job.profile, jobId: key, uploadedImage: shotUpload, continuityImage, firstFrame, lastFrame, cameraTransition: shot.camera_transition, sound: brandStory ? shot.sound_prompt : undefined, prompt, seed: attempt.seed, creativeMotion: isActionCut(job.storyboard), textEncoder: wan.textEncoder });
         const output = await waitForGeneration(job, workflow, crypto.randomUUID(), attemptStart, attemptEnd, shotMessage);
         const params = new URLSearchParams({ filename: output.filename, subfolder: output.subfolder || '', type: output.type || 'output' });
         const video = await readComfy(`view?${params}`, (response) => response.arrayBuffer(), 60_000);
@@ -811,7 +1050,7 @@ async function processJob(job) {
       if (job.mode === 'baseline') break;
       updateJob(job, { status: 'reviewing', stage: 'quality_review', progress: Math.round(attemptEnd), currentShotId: shot.id, message: `GPT 正在质检${shotMessage}…` });
       const reviewStarted = Date.now();
-      attempt.review = await reviewGeneratedVideo(job, rawPath, shotReferencePath, key, shot);
+      attempt.review = await reviewGeneratedVideo(job, rawPath, shotReferencePath, key, shot, continuityPath, startGuidePath);
       attempt.reviewMs = Date.now() - reviewStarted;
       const review = attempt.review;
       logStage(job, 'gpt_review', `${shotMessage}${review.status !== 'completed' ? '质检不可用，需人工检查' : review.approved ? '质检通过' : '质检未通过'}`, attempt.reviewMs);
@@ -851,12 +1090,14 @@ async function processJob(job) {
   const finalPath = path.join(mediaRoot, `${job.id}.mp4`);
   try {
     if (revision && job.narrationEnabled) logStage(job, 'narration', '沿用来源成片的配音与字幕');
-    const tracks = await composeAd(job, selectedAttempts, imagePath, finalPath, outputFormats['9:16'], revision?.sourceOutput);
+    const formatName = primaryFormat(job);
+    const format = outputFormats[formatName];
+    const tracks = await composeAd(job, selectedAttempts, imagePath, finalPath, format, revision?.sourceOutput);
     if (revision) logStage(job, 'ffmpeg', '替换指定镜头并合成新版，原版已保留', tracks.renderMs);
-    const output = { format: '9:16', width: 576, height: 1024, videoUrl: `/media/${job.id}.mp4`, fileName: `${safeText(job.product.name, 18)}-广告短片.mp4`, captionsUrl: tracks.captionsUrl, framing: tracks.framing };
-    await updateJob(job, { ...tracks, outputs: { '9:16': output }, outputFormat: '9:16', status: 'completed', stage: 'ready', progress: 100, elapsedMs: Date.now() - started, duration: job.storyboard.shots.at(-1).end_seconds, message: revision ? '修改版已合成，原版已保留' : needsReview ? '成片已合成，等待人工确认' : '广告成片已完成', videoUrl: output.videoUrl, fileName: output.fileName, completedAt: new Date().toISOString() });
+    const output = { format: formatName, width: format.width, height: format.height, videoUrl: `/media/${job.id}.mp4`, fileName: `${safeText(job.product.name, 18)}-广告短片.mp4`, captionsUrl: tracks.captionsUrl, framing: tracks.framing };
+    await updateJob(job, { ...tracks, outputs: { [formatName]: output }, outputFormat: formatName, status: 'completed', stage: 'ready', progress: 100, elapsedMs: Date.now() - started, duration: job.storyboard.shots.at(-1).end_seconds, message: revision ? '重拍候选已合成，等待对比确认' : needsReview ? '成片已合成，等待人工确认' : '广告成片已完成', videoUrl: output.videoUrl, fileName: output.fileName, completedAt: new Date().toISOString() });
   } catch (error) {
-    updateJob(job, { status: 'completed', stage: 'raw_video', progress: 100, elapsedMs: Date.now() - started, message: '视频已生成；自动合成未完成，保留 Wan 原片', compositionWarning: error.message, videoUrl: (revision ? selectedShots.find((item) => item.shotId === revision.shotId) : selectedShots.at(-1)).videoUrl, fileName: `${safeText(job.product.name, 18)}-Wan原片.mp4`, completedAt: new Date().toISOString() });
+    updateJob(job, { status: 'completed', stage: 'raw_video', progress: 100, elapsedMs: Date.now() - started, message: '视频已生成，自动合成未完成，已保留镜头原片', compositionWarning: error.message, videoUrl: (revision ? selectedShots.find((item) => item.shotId === revision.shotId) : selectedShots.at(-1)).videoUrl, fileName: `${safeText(job.product.name, 18)}-镜头原片.mp4`, completedAt: new Date().toISOString() });
   }
 }
 
@@ -878,11 +1119,15 @@ async function askPlanner(input) {
   return plannerClient.ask(input);
 }
 
-async function extractReviewFrames(videoPath, jobId, durationSeconds) {
+async function extractReviewFrames(videoPath, jobId, durationSeconds, boundaryFps) {
   const directory = path.join(mediaRoot, `${jobId}-frames`);
   await fs.mkdir(directory, { recursive: true });
   const frames = [];
   const timestamps = [0.05, 0.25, 0.5, 0.75, 0.95].map((fraction) => Number((durationSeconds * fraction).toFixed(2)));
+  if (boundaryFps) {
+    timestamps.unshift(0);
+    timestamps.push(Math.floor((Math.ceil(durationSeconds * boundaryFps) - 1) * 1000 / boundaryFps) / 1000);
+  }
   for (let index = 0; index < timestamps.length; index += 1) {
     const file = path.join(directory, `frame-${index + 1}.jpg`);
     await runFfmpeg(['-y', '-ss', String(timestamps[index]), '-i', videoPath, '-frames:v', '1', '-vf', 'scale=512:-2', '-q:v', '3', file]);
@@ -909,24 +1154,52 @@ const reviewResponseSchema = {
   required: [...reviewScoreKeys, 'approved', 'issues', 'revision_prompt'], additionalProperties: false,
 };
 
-async function reviewGeneratedVideo(job, rawVideoPath, referencePath, attemptKey, shot) {
+async function reviewGeneratedVideo(job, rawVideoPath, referencePath, attemptKey, shot, continuityPath, startGuidePath) {
   if (plannerState.status !== 'ready') return { status: 'error', model: planner.modelId, reason: 'GPT 尚未就绪。', frames: [] };
   let extracted;
-  const segmentEnd = isActionCut(job.storyboard) && shot.id === 'detail' ? job.storyboard.shots.at(-1).end_seconds : shot.end_seconds;
+  const segmentEnd = hasClosingOverlay(job.storyboard) && shot.id === 'detail' ? job.storyboard.shots.at(-1).end_seconds : shot.end_seconds;
   const sourceSeconds = job.profile.frames / (job.profile.fps || 24);
-  const visibleSeconds = job.model === wan14.name ? sourceSeconds : Math.min(segmentEnd - shot.start_seconds, sourceSeconds);
-  try { extracted = await extractReviewFrames(rawVideoPath, attemptKey, visibleSeconds); }
+  const brandStory = job.model === h3.name && Boolean(job.storyboard.campaign.story_turn);
+  const retimed = job.model === wan14.name || brandStory || usesRetimedShots(job);
+  const visibleSeconds = retimed ? sourceSeconds : Math.min(segmentEnd - shot.start_seconds, sourceSeconds);
+  const revision = job.userRevision;
+  const nextFrame = revision?.nextFrame;
+  const checkBoundaries = startGuidePath || revision?.frameGuides || revision?.actionEnd;
+  try { extracted = await extractReviewFrames(rawVideoPath, attemptKey, visibleSeconds, checkBoundaries ? job.profile.fps || 24 : undefined); }
   catch (error) { return { status: 'error', model: planner.modelId, reason: `无法抽取质检帧：${error.message}`, frames: [] }; }
   const timestamps = extracted.frames.map((frame) => frame.time);
+  const chooseContinuityFrame = brandStory && isBrandFilm(job.storyboard) && shot.id !== 'detail';
+  const schema = chooseContinuityFrame ? {
+    ...reviewResponseSchema,
+    properties: {
+      ...reviewResponseSchema.properties,
+      continuity_frame_index: { type: 'integer', minimum: 0, maximum: timestamps.length },
+    },
+    required: [...reviewResponseSchema.required, 'continuity_frame_index'],
+  } : reviewResponseSchema;
   const facts = job.storyboard?.campaign?.source_facts || [job.product.benefit];
-  const prompt = `你是独立广告画面质检员。第 1 张图是商品参考图，之后是按时间顺序抽取的“镜头 ${shot.order}：${shot.label}”生成帧（约 ${timestamps.map((time) => time.toFixed(2)).join('、')} 秒）。先查看全部生成帧，再判断商品动作是否从开始发展到可见结果。该镜头要求：${shot.visual_prompt}。已确认商品事实：${facts.join('；')}。只判断图像可见证据。检查商品是否明显变形、变色或替换，镜头是否匹配要求，以及是否有文字乱码、结构损坏或突兀伪影。不要把镜头移动、背景变化或手接近商品当成商品动作已完成。分数为 1 到 5：5 表示优秀且没有实质问题，4 表示只有轻微问题，3 表示明显但有限的问题，1 表示严重失败。动作结果在任一后段帧中清楚可见时，动作清晰度至少为 4。只有发现明确、可定位的问题才写入 issues；没有明确问题必须返回空数组。issues 中的每条证据须指出时间点和画面中实际看到的缺陷，禁止填写泛化或占位文字。同类 minor 问题对应评分最高为 4，major 问题对应评分最高为 2；若评分与问题列表冲突，先复核全部帧再输出。返回 JSON 对象，包含 product_identity_score、prompt_match_score、motion_clarity_score、artifact_score 四个 1-5 整数分数、approved 布尔值、issues 数组（每项含 time_seconds 数值、category 字符串、severity 为 minor 或 major、evidence 字符串）、revision_prompt 字符串。若动作结果不可见，动作清晰度不得高于 2 且 approved 必须为 false。approved 仅在商品外观保持、动作可辨认且无严重伪影时为 true。无法判断的内容不要臆测。`;
+  const prompt = `你是独立广告画面质检员。第 1 张图是商品参考图，之后是按时间顺序抽取的“镜头 ${shot.order}：${shot.label}”生成帧（约 ${timestamps.map((time) => time.toFixed(2)).join('、')} 秒）。先查看全部生成帧，再判断商品动作是否从开始发展到可见结果。该镜头要求：${shot.visual_prompt}。已确认商品事实：${facts.join('；')}。只判断图像可见证据。检查商品是否明显变形、变色或替换，镜头是否匹配要求，以及是否有文字乱码、结构损坏或突兀伪影。目标成片画幅为 ${primaryFormat(job)}。参考帧经过等比缩放，成片画幅由导出参数确定。构图质检只报告场景内部可见且占据明显面积的边框、持续黑边或模糊填充，归为 artifact 并指出位置和时间。不要把镜头移动、背景变化或手接近商品当成商品动作已完成。分数为 1 到 5：5 表示优秀且没有实质问题，4 表示只有轻微问题，3 表示明显但有限的问题，1 表示严重失败。动作结果在任一后段帧中清楚可见时，动作清晰度至少为 4。只有发现明确、可定位的问题才写入 issues；没有明确问题必须返回空数组。issues 中的每条证据须指出时间点和画面中实际看到的缺陷，禁止填写泛化或占位文字。同类 minor 问题对应评分最高为 4，major 问题对应评分最高为 2；若评分与问题列表冲突，先复核全部帧再输出。返回 JSON 对象，包含 product_identity_score、prompt_match_score、motion_clarity_score、artifact_score 四个 1-5 整数分数、approved 布尔值、issues 数组（每项含 time_seconds 数值、category 字符串、severity 为 minor 或 major、evidence 字符串）、revision_prompt 字符串。若动作结果不可见，动作清晰度不得高于 2 且 approved 必须为 false。approved 仅在商品外观保持、动作可辨认且无严重伪影时为 true。无法判断的内容不要臆测。`;
   try {
     const result = await askPlanner({
       system: '你是严格且保守的多模态广告质检模型。以商品参考图为事实依据，不以文案自我证明画面质量。明确区分观察与推测。只输出符合 Schema 的 JSON。',
-      prompt,
-      imagePaths: [{ path: referencePath, label: '商品参考图' }, ...extracted.frames.map((frame, index) => ({ path: frame.path, label: `生成帧 ${index + 1} · ${frame.time}s` }))],
+      prompt: [
+        prompt,
+        chooseContinuityFrame && '请选择一张当前镜头生成帧作为换机位时的外观参考。优先选择能分辨人物面貌、衣着和关键道具的清楚画面，无人物时选商品与道具最清楚的一张。continuity_frame_index 返回生成帧编号，从 1 起算，只从生成帧中选。没有可用帧时返回 0。',
+        brandStory && '这个品牌故事的情绪变化必须由画面中的关键动作体现。清楚看到画面指令中承担转折的动作或反应才可给动作清晰度 4 分以上。若动作发生在画外或被挡住，指出哪张当前镜头的图能确认这个问题。',
+        continuityPath && '另附上一镜供对照。按当前镜头的抽帧判断人物、衣着、商品或道具能否接上。如果出现明确且影响理解的断裂，把具体差异和当前镜头对应的时间点写入 prompt_match。场地、机位和构图有意变化时允许变化。上一镜的图不能作为当前镜头的证据。',
+        startGuidePath && '另附用户确认的分镜首帧。和当前镜头的第 1 张生成帧对比，检查主要人物、布景和商品位置。出现明显变化时，把差异记录为 0 秒的 prompt_match 问题。',
+        revision?.actionEnd && `核对当前镜头的最后一帧及此前的动作是否达到用户要求的可见终点：${JSON.stringify(revision.actionEnd)}。`,
+        nextFrame && '另附下一镜开头抽帧。把当前镜尾与之对照，检查商品、持握状态和动作是否接得上。仅报告影响理解的具体断裂，并标注当前镜头里的时间点。',
+      ].filter(Boolean).join(' '),
+      imagePaths: [
+        { path: referencePath, label: '商品参考图' },
+        ...extracted.frames.map((frame, index) => ({ path: frame.path, label: `生成帧 ${index + 1} · ${frame.time}s` })),
+        ...(startGuidePath ? [{ path: startGuidePath, label: '已确认的分镜首帧' }] : []),
+        ...(continuityPath ? [{ path: continuityPath, label: '上一镜参考画面' }] : []),
+        ...(nextFrame ? [{ path: path.join(mediaRoot, nextFrame.url.slice('/media/'.length)), label: '下一镜开头抽帧' }] : []),
+      ],
       maxTokens: 1000,
-      schema: reviewResponseSchema,
+      schema,
     });
     for (const key of ['product_identity_score', 'prompt_match_score', 'motion_clarity_score', 'artifact_score']) if (!Number.isInteger(result[key]) || result[key] < 1 || result[key] > 5) throw new Error(`质检返回无效分数：${key}`);
     if (typeof result.approved !== 'boolean' || !Array.isArray(result.issues) || typeof result.revision_prompt !== 'string') throw new Error('质检结果结构不完整。');
@@ -941,10 +1214,13 @@ async function reviewGeneratedVideo(job, rawVideoPath, referencePath, attemptKey
       approved: Boolean(result.approved),
       issues: Array.isArray(result.issues) ? result.issues.slice(0, 5) : [],
       revisionPrompt: safeText(result.revision_prompt, 500),
+      ...(Number.isInteger(result.continuity_frame_index) && extracted.frames[result.continuity_frame_index - 1] && {
+        continuityFrameIndex: result.continuity_frame_index - 1,
+      }),
       frames: extracted.frames.map((frame) => ({ time: frame.time, url: `/media/${attemptKey}-frames/${path.basename(frame.path)}` })),
     };
     const endingCheck = await inspectEnding(askPlanner, { productName: job.product.name, facts, referencePath, frame: extracted.frames.at(-1) });
-    return applyEndingEvidence(review, endingCheck);
+    return applyEndingEvidence(review, endingCheck, { requireVisibleAction: brandStory });
   } catch (error) {
     return { status: 'error', model: planner.modelId, reason: error.message, frames: extracted.frames.map((frame) => ({ time: frame.time, url: `/media/${attemptKey}-frames/${path.basename(frame.path)}` })) };
   }
@@ -954,23 +1230,34 @@ async function revisePrompt(job, attempt) {
   const shot = job.storyboard.shots.find((item) => item.id === attempt.shotId);
   const actionCut = isActionCut(job.storyboard);
   const revision = await askPlanner({
-    system: '你是负责按质检证据修改 Wan 图生视频提示词的广告导演。保留原来要展示的明确产品动作和商品身份约束，只针对问题改写。动作不明显时要增强动作幅度和起止状态，不得退化成静止产品图。只返回 JSON，格式严格为 {"prompt":"..."}。prompt 值使用英文，不得添加画面文字或商品事实。',
-    prompt: `镜头 ${shot.order}（${shot.label}）：${shot.visual_prompt}\n本次实际指令：${attempt.prompt}\n质检问题：${JSON.stringify(attempt.review.issues)}\n质量分：商品 ${attempt.review.productIdentityScore}/5，匹配 ${attempt.review.promptMatchScore}/5，动作清晰度 ${attempt.review.motionClarityScore}/5，伪影 ${attempt.review.artifactScore}/5\n模型建议：${attempt.review.revisionPrompt || '按上述可观察的问题明确修正动作表现。'}\n商品参考图和 Wan 参数保持不变。保留本镜头具体产品动作，不用文字、光影或背景描述替代动作；加强动作的起点、过程和可见结果。保持商品外观一致、只出现单个主体、排除可见文字和 Logo。返回 {"prompt":"英文提示词"}。`,
+    system: '你是负责按质检证据修改视频生成提示词的广告导演。保留原来要展示的明确产品动作和商品身份约束，只针对问题改写。动作不明显时要增强动作幅度和起止状态，不得退化成静止产品图。只返回 JSON，格式严格为 {"prompt":"..."}。prompt 值使用英文，不得添加画面文字或商品事实。若输入提到文案、字幕或文字位置，只写具体的现场构图，例如干净的墙面。不要在返回的镜头指令中提到标题、文字内容、字幕、行动引导或后期叠字。',
+    prompt: `镜头 ${shot.order}（${shot.label}）：${shot.visual_prompt}\n本次实际指令：${attempt.prompt}\n质检问题：${JSON.stringify(attempt.review.issues)}\n质量分：商品 ${attempt.review.productIdentityScore}/5，匹配 ${attempt.review.promptMatchScore}/5，动作清晰度 ${attempt.review.motionClarityScore}/5，伪影 ${attempt.review.artifactScore}/5\n模型建议：${attempt.review.revisionPrompt || '按上述可观察的问题明确修正动作表现。'}\n沿用商品参考图和生成参数。保留本镜头具体产品动作，不用文字、光影或背景描述替代动作；加强动作的起点、过程和可见结果。保持商品外观一致和完整布景。出现边框或模糊补边时，明确要求场景铺满画幅，不添加可见文字或 Logo。返回 {"prompt":"英文提示词"}。${job.model === h3.name ? `\nH3 镜头规则：${h3PromptSkill(job.product.tone).shot}` : ''}`,
     maxTokens: 450,
     schema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'], additionalProperties: false },
   });
   const value = cleanEnglishPrompt(revision.prompt);
   if (value.length < 20 || value === cleanEnglishPrompt(attempt.prompt)) throw new Error('GPT 未返回有效的新英文画面指令，已停止返工。');
   const guardrail = 'Show one clear, continuous product action with a visible start and end. Keep exactly one product with the same silhouette, color and details as the reference. Do not create readable text, letters, numbers, labels, logos, subtitles or watermarks anywhere in the frame.';
-  return actionCut ? value : `${value} ${guardrail}`;
+  return actionCut || job.model === h3.name ? value : `${value} ${guardrail}`;
 }
 
 async function planUserRevision(job, shot) {
-  const { feedback, originalPrompt } = job.userRevision;
+  const { feedback, originalPrompt, actionEnd, frameGuides } = job.userRevision;
+  const closingShot = hasClosingOverlay(job.storyboard) && shot.id === 'detail';
+  const end = closingShot ? job.storyboard.shots.at(-1).end_seconds : shot.end_seconds;
+  const format = primaryFormat(job);
+  const sourceDuration = job.profile.frames / (job.profile.fps || 24);
+  const duration = usesRetimedShots(job) ? end - shot.start_seconds : Math.min(end - shot.start_seconds, sourceDuration);
   const { prompt } = await askPlanner({
-    system: 'You are a video director rewriting ONE shot for image-to-video. Fulfill the editor’s requested change, including substitutions of action or camera movement. Keep unrelated details, the same single product from the reference image, and its visible design. Do not add text, logos or unsupported product claims. Return a JSON object with one field, prompt, written in concise English.',
-    prompt: `Editor feedback: ${JSON.stringify(feedback)}\nPrevious camera direction: ${JSON.stringify(originalPrompt)}\nTarget duration: ${Math.min(shot.end_seconds - shot.start_seconds, job.profile.frames / 24).toFixed(1)} seconds. Write two or three short sentences describing camera behavior and visible start, action, and end. If the feedback asks for a stationary camera, say it explicitly and remove any contradictory camera movement. The image is the product reference.`,
-    imagePaths: [job.referencePath],
+    system: `You are a video director rewriting ONE shot for image-to-video. Fulfill the editor’s requested change, including substitutions of action or camera movement. Keep unrelated details, the same single product from the reference image, and its visible design. The renderer handles copy separately. Convert any request for copy placement into a description of physical scenery in that part of the frame, such as a plain wall. Omit all references to titles, copy, captions, logos, overlays and post-production from the shot direction. Return a JSON object with one field, prompt, written in concise English.${job.model === h3.name ? `\nH3 镜头规则：${h3PromptSkill(job.product.tone).shot}` : ''}`,
+    prompt: `Editor feedback: ${JSON.stringify(feedback)}\nPrevious camera direction: ${JSON.stringify(originalPrompt)}\n${actionEnd ? `Required visible end state: ${JSON.stringify(actionEnd)}. Include it in the final sentence.\n` : ''}Target: ${duration.toFixed(1)} seconds, ${format}. Write two or three short sentences describing camera behavior and visible start, action, and end. If the feedback asks for a stationary camera, say it explicitly and remove any contradictory camera movement. The first image is the product reference. Respect any separately labeled start and end frames.${closingShot ? ' In the final two seconds, keep the recognizable product fully visible with a margin from every frame edge.' : ''}`,
+    imagePaths: [
+      { path: job.referencePath, label: '商品参考图' },
+      ...Object.entries(frameGuides || {}).map(([position, frame]) => ({
+        path: path.join(mediaRoot, frame.url.slice('/media/'.length)),
+        label: position === 'first' ? '选定的镜头起点' : '选定的镜头终点。动作须自然到达这个可见状态。',
+      })),
+    ],
     maxTokens: 260,
     schema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'], additionalProperties: false },
   });
@@ -981,7 +1268,7 @@ async function planUserRevision(job, shot) {
 
 app.use(express.json({ limit: '2mb' }));
 app.use('/media', express.static(mediaRoot, { fallthrough: false, immutable: true, maxAge: '1h' }));
-mountExperiments(app, {
+await mountExperiments(app, {
   jobs, mediaRoot, evaluationsRoot, primaryOutput,
   async renderOpening(file) {
     const name = `${path.parse(file).name}-blind-opening-2s.mp4`;
@@ -1002,7 +1289,7 @@ mountExperiments(app, {
     try {
       const primary = primaryOutput(audit);
       const filename = `${audit.id}-first-round-v1.mp4`;
-      const tracks = await composeAd(audit, attempts, audit.referencePath, path.join(mediaRoot, filename), outputFormats['9:16'], primary);
+      const tracks = await composeAd(audit, attempts, audit.referencePath, path.join(mediaRoot, filename), outputFormats[primaryFormat(audit)], primary);
       const output = { ...primary, ...tracks, videoUrl: `/media/${filename}`, fileName: `${safeText(audit.product.name, 18)}-首轮基线.mp4` };
       await updateJob(audit, { firstRoundOutput: output });
       return output;
@@ -1014,12 +1301,12 @@ mountExperiments(app, {
 app.get('/api/status', (_request, response) => {
   response.json({
     service: serviceState,
-    videoModel: wanModel,
-    creativeVideoModel: creativeModel?.name || wanModel,
-    creativeService: creativeServiceState || serviceState,
+    videoModel: videoModel.name,
+    creativeVideoModel: videoModel.name,
+    creativeService: serviceState,
     planner: plannerState,
     narration: narrationStatus(),
-    profile,
+    profile: videoModel.profile,
     queue: { waiting: pendingJobs.length, activeJobId: activeJob?.id || null },
   });
 });
@@ -1035,11 +1322,99 @@ app.get('/api/jobs/:id', (request, response) => {
   return response.json({ job: publicJob(job) });
 });
 
+function checkedCaptionEdits(edits, cues, shots) {
+  if (!Array.isArray(edits) || edits.length > cues.length) throw new Error('字幕编辑内容无效。');
+  const seen = new Set();
+  const normalized = edits.map((entry) => {
+    const { shotId, text, start, end } = entry || {};
+    const shot = shots.find((item) => item.id === shotId);
+    if (!shot || seen.has(shotId) || !cues.some((cue) => cue.shotId === shotId)
+      || !validSpeech(text) || !normalizeSpeech(text)
+      || !Number.isFinite(start) || !Number.isFinite(end)) throw new Error('请选择已有字幕并填写 1–120 字。');
+    const from = Math.round(start * 1000);
+    const to = Math.round(end * 1000);
+    if (from < shot.start_seconds * 1000 || to > shot.end_seconds * 1000 || to - from < minimumCaptionSeconds * 1000) {
+      throw new Error(`「${shot.label}」的字幕须在该镜头内，并至少显示 ${minimumCaptionSeconds} 秒。`);
+    }
+    seen.add(shotId);
+    return { shotId, text: normalizeSpeech(text), start: from / 1000, end: to / 1000 };
+  });
+  return normalized.sort((left, right) => left.start - right.start);
+}
+
+app.post('/api/jobs/:id/finish', async (request, response) => {
+  const job = jobs.get(request.params.id);
+  if (!job) return response.status(404).json({ error: '未找到成片。' });
+  const { music, voiceVersionId, placement = 'center', transition = 'cut', soundBridge = false, captionMotion = false, captionEdits: requestedEdits = [] } = request.body || {};
+  if (typeof transition !== 'string' || !Object.hasOwn(transitionOptions, transition)
+    || typeof soundBridge !== 'boolean' || typeof captionMotion !== 'boolean') {
+    return response.status(400).json({ error: '请选择有效的转场、现场声和字幕设置。' });
+  }
+  if (typeof music !== 'string' || !Object.hasOwn(soundtrackOptions, music)) return response.status(400).json({ error: '请选择可用的配乐。' });
+  const voiceVersion = job.narrationVersions?.find((entry) => entry.id === voiceVersionId);
+  if (voiceVersionId != null && !voiceVersion) return response.status(404).json({ error: '未找到配音版本。' });
+  const formatName = primaryFormat(job);
+  const source = voiceVersion ? voiceVersion.outputs[formatName] : primaryOutput(job);
+  if (job.status !== 'completed' || !source || !job.selectedShots?.length || !job.referencePath || runningExports.has(job.id)) {
+    return response.status(409).json({ error: '成片还在准备中，请稍后重试。' });
+  }
+  const shots = job.selectedShots.map((shot) => job.attempts.find((attempt) => attempt.number === shot.attemptNumber));
+  if (shots.some((attempt) => !attempt?.videoUrl)) return response.status(409).json({ error: '分镜原片缺失，无法合成包装版。' });
+  if (typeof placement !== 'string' || !Object.hasOwn(endCardPlacements, placement) || (formatName !== '16:9' && placement !== 'center')) {
+    return response.status(400).json({ error: '请选择适用当前画幅的片尾位置。' });
+  }
+  const soundtrack = resolveSoundtrack(music, job.product.tone);
+  const cues = (voiceVersion || job.narration)?.cues || [];
+  const audioCuts = soundBridge && job.ambienceUrl ? sceneSoundCutPoints(job.storyboard, cues) : [];
+  if (soundBridge && !audioCuts.length) return response.status(400).json({ error: '当前成片没有可交叠的现场声切点。' });
+  if (captionMotion && !cues.length) return response.status(400).json({ error: '当前成片没有已对齐的字幕。' });
+  let captionEdits;
+  try {
+    captionEdits = checkedCaptionEdits(requestedEdits, cues, job.storyboard.shots);
+  } catch (error) {
+    return response.status(400).json({ error: error.message });
+  }
+  const baseKey = finishVersionKey(voiceVersion?.id, soundtrack, placement, { transition, soundBridge, captionMotion });
+  const key = captionEdits.length ? `${baseKey}-captions-${crypto.createHash('sha256').update(JSON.stringify(captionEdits)).digest('hex').slice(0, 20)}` : baseKey;
+  const format = outputFormats[formatName];
+  runningExports.add(job.id);
+  try {
+    const previous = job.finishedOutputs?.[key];
+    if (previous && await fs.access(path.join(mediaRoot, path.basename(previous.videoUrl))).then(() => true, () => false)) {
+      return response.json({ job: publicJob(job), output: previous });
+    }
+    const filename = `${job.id}-finished-${key}.mp4`;
+    const settings = {
+      soundtrack, cues, placement, transition, audioCuts, captionMotion,
+      captions: applyCaptionEdits(cues, captionEdits), captionEdited: captionEdits.length > 0,
+    };
+    const tracks = await composeAd(job, shots, job.referencePath, path.join(mediaRoot, filename), format, source, undefined, settings);
+    const edition = [soundtrackOptions[soundtrack], endCardPlacements[placement],
+      transition === 'dissolve' && transitionOptions[transition], soundBridge && '声音跨切', captionMotion && '动态字幕', captionEdits.length && '字幕修整'].filter(Boolean).join('-');
+    const output = {
+      ...source, soundtrack, placement, transition, audioCuts, captionMotion,
+      ...(captionEdits.length && { captionEdits, settingsKey: baseKey, voiceVersionId: voiceVersion?.id || null }),
+      captionsUrl: tracks.captionsUrl, ...(tracks.subtitleFileUrl && { subtitleFileUrl: tracks.subtitleFileUrl }),
+      videoUrl: `/media/${filename}`,
+      fileName: `${safeText(job.product.name, 18)}-包装版-${edition}-${format.key}.mp4`,
+    };
+    await updateJob(job, { finishedOutputs: { ...job.finishedOutputs, [key]: output } });
+    return response.json({ job: publicJob(job), output });
+  } catch (error) {
+    console.error('成片包装失败：', error.message);
+    return response.status(500).json({ error: '成片包装失败，请重试。' });
+  } finally {
+    runningExports.delete(job.id);
+  }
+});
+
 app.post('/api/jobs/:id/recompose', async (request, response) => {
   const job = jobs.get(request.params.id);
-  const formatName = request.body?.format || '9:16';
+  const sourceFormat = primaryFormat(job);
+  const formatName = request.body?.format || sourceFormat;
   const format = Object.hasOwn(outputFormats, formatName) ? outputFormats[formatName] : null;
-  if (!format) return response.status(400).json({ error: '画幅只支持 9:16、1:1 或 16:9。' });
+  if (!format) return response.status(400).json({ error: '画幅比例只支持 16:9、9:16 或 1:1。' });
+  const isPrimary = formatName === sourceFormat;
   const style = request.body?.style || 'original';
   if (!['original', 'soft-matte'].includes(style)) return response.status(400).json({ error: '未知的画面处理方式。' });
   const voiceVersionId = request.body?.voiceVersionId;
@@ -1050,11 +1425,12 @@ app.post('/api/jobs/:id/recompose', async (request, response) => {
   if (selectedAttempts.some((attempt) => !attempt?.videoUrl)) return response.status(409).json({ error: '至少一个分镜原片不存在，无法重新合成。' });
   runningExports.add(job.id);
   try {
-    const primary = primaryOutput(job);
+    const savedPrimary = primaryOutput(job);
     const hasFile = (candidate) => candidate && fs.access(path.join(mediaRoot, path.basename(candidate.videoUrl))).then(() => true, () => false);
+    const primary = await hasFile(savedPrimary) ? savedPrimary : null;
     if (style === 'soft-matte' && job.renderPolicy !== softMattePolicy) {
       if (!job.conditioning?.padded) return response.status(409).json({ error: '这条成片没有可追踪的补边区域。' });
-      const audioSource = voiceVersion ? Object.values(voiceVersion.outputs).find((output) => output.format === '9:16') || Object.values(voiceVersion.outputs)[0] : primary;
+      const audioSource = voiceVersion ? voiceVersion.outputs[sourceFormat] || Object.values(voiceVersion.outputs)[0] : primary;
       if (!await hasFile(audioSource)) return response.status(409).json({ error: '原成片或指定配音版不存在，无法保留音轨。' });
       const voiceKey = voiceVersion?.id || 'original';
       const outputs = job.softenedOutputs?.[voiceKey] || {};
@@ -1065,23 +1441,23 @@ app.post('/api/jobs/:id/recompose', async (request, response) => {
       await updateJob(job, { softenedOutputs: { ...job.softenedOutputs, [voiceKey]: { ...outputs, [formatName]: output } } });
       return response.json({ job: publicJob(job), output, reused: false });
     }
-    if (primary && job.videoUrl !== primary.videoUrl) await updateJob(job, { ...primary, outputs: { ...job.outputs, '9:16': primary }, outputFormat: '9:16' });
+    if (primary && job.videoUrl !== primary.videoUrl) await updateJob(job, { ...primary, outputs: { ...job.outputs, [sourceFormat]: primary }, outputFormat: sourceFormat });
     const existingVersion = voiceVersion?.outputs[formatName];
     if (await hasFile(existingVersion)) return response.json({ job: publicJob(job), output: existingVersion, reused: true });
-    let output = formatName === '9:16' ? primary : job.outputs?.[formatName];
+    let output = isPrimary ? primary : job.outputs?.[formatName];
     const reuseOriginal = await hasFile(output);
     if (!reuseOriginal) {
-      if (!primary && formatName !== '9:16') return response.status(409).json({ error: '请先重新合成 9:16 竖屏，再从竖屏复用配音和字幕。' });
-      const videoName = formatName === '9:16' ? `${job.id}.mp4` : `${job.id}-${format.key}-v2.mp4`;
-      const tracks = await composeAd(job, selectedAttempts, job.referencePath, path.join(mediaRoot, videoName), format, formatName !== '9:16' ? primary : job.userRevision?.sourceOutput);
+      if (!primary && !isPrimary) return response.status(409).json({ error: `请先重新合成 ${outputFormats[sourceFormat].label} 成片，以便复用配音和字幕。` });
+      const videoName = isPrimary ? `${job.id}.mp4` : `${job.id}-${format.key}-v2.mp4`;
+      const tracks = await composeAd(job, selectedAttempts, job.referencePath, path.join(mediaRoot, videoName), format, !isPrimary ? primary : job.userRevision?.sourceOutput);
       output = { format: formatName, width: format.width, height: format.height, videoUrl: `/media/${videoName}`, fileName: `${safeText(job.product.name, 18)}-${format.key}.mp4`, captionsUrl: tracks.captionsUrl, renderMs: tracks.renderMs, framing: tracks.framing };
       await updateJob(job, {
-        outputs: { ...(job.outputs || {}), ...(primary ? { '9:16': primary } : {}), [formatName]: output },
-        ...(formatName === '9:16' ? { ...tracks, videoUrl: output.videoUrl, fileName: output.fileName, outputFormat: '9:16', stage: 'ready', recoveredComposition: true, message: job.needsReview ? '成片已合成，等待人工确认' : '广告成片已完成', compositionWarning: undefined, duration: job.storyboard.shots.at(-1).end_seconds } : {}),
+        outputs: { ...(job.outputs || {}), ...(primary ? { [sourceFormat]: primary } : {}), [formatName]: output },
+        ...(isPrimary ? { ...tracks, videoUrl: output.videoUrl, fileName: output.fileName, outputFormat: sourceFormat, stage: 'ready', recoveredComposition: true, message: job.needsReview ? '成片已合成，等待人工确认' : '广告成片已完成', compositionWarning: undefined, duration: job.storyboard.shots.at(-1).end_seconds } : {}),
       });
     }
     if (!voiceVersion) return response.json({ job: publicJob(job), output, reused: Boolean(reuseOriginal) });
-    const donor = Object.values(voiceVersion.outputs).find((item) => item.videoUrl !== existingVersion?.videoUrl) || voiceVersion.outputs['9:16'];
+    const donor = voiceVersion.outputs[sourceFormat];
     if (!await hasFile(donor)) return response.status(409).json({ error: '该配音版本的音轨文件缺失，请重新配音。' });
     const temp = await fs.mkdtemp(path.join(storageRoot, 'render-dub-format-'));
     try {
@@ -1096,7 +1472,7 @@ app.post('/api/jobs/:id/recompose', async (request, response) => {
       await fs.rm(temp, { recursive: true, force: true });
     }
   } catch (error) {
-    if (style === 'original' && formatName === '9:16' && !voiceVersion) await updateJob(job, { stage: 'raw_video', compositionWarning: error.message });
+    if (style === 'original' && isPrimary && !voiceVersion) await updateJob(job, { stage: 'raw_video', compositionWarning: error.message });
     return response.status(500).json({ error: error.message, job: publicJob(job) });
   } finally {
     runningExports.delete(job.id);
@@ -1104,13 +1480,13 @@ app.post('/api/jobs/:id/recompose', async (request, response) => {
 });
 
 app.post('/api/narration/preview', async (request, response) => {
-  const { text: raw, duration, voice = narrationVoice } = request.body || {};
+  const { text: raw, duration, voice = defaultNarrationVoice(), delivery = 'middle' } = request.body || {};
   const text = normalizeSpeech(raw);
-  if (!text || !validSpeech(raw) || typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0.5 || duration > 15 || typeof voice !== 'string' || !Object.hasOwn(voicePresets, voice)) return response.status(400).json({ error: '请填写 1–120 字口播，并选择有效时长和音色。' });
-  if (!narrationStatus().available) return response.status(503).json({ error: '本机的高质量配音模型未安装。' });
+  if (!text || !validSpeech(raw) || typeof duration !== 'number' || !Number.isFinite(duration) || duration < 0.5 || duration > 15 || typeof voice !== 'string' || !Object.hasOwn(voicePresets, voice) || !['opening', 'middle', 'closing'].includes(delivery)) return response.status(400).json({ error: '请填写 1–120 字口播，并选择有效时长和音色。' });
+  if (!voiceInstalled(voice)) return response.status(503).json({ error: '所选配音音色暂不可用。' });
   const temp = await fs.mkdtemp(path.join(storageRoot, 'render-voice-preview-'));
   try {
-    const clip = await previewNarration(text, duration, temp, voice);
+    const clip = await previewNarration(text, duration, temp, voice, delivery);
     return response.set('Cache-Control', 'no-store').json({ audio: `data:audio/wav;base64,${(await fs.readFile(clip.audioPath)).toString('base64')}`, fits: Boolean(clip.pcm), naturalSeconds: clip.naturalSeconds });
   } catch (error) {
     return response.status(502).json({ error: error.message });
@@ -1124,12 +1500,12 @@ app.post('/api/jobs/:id/narration', async (request, response) => {
   const original = job && primaryOutput(job);
   if (!job || job.status !== 'completed' || !original || !job.storyboard?.shots?.length) return response.status(409).json({ error: '需要先生成一条有完整画面的成片。' });
   if (runningExports.has(job.id)) return response.status(409).json({ error: '此任务正在制作另一个导出版本。' });
-  const { voice = narrationVoice, lines } = request.body || {};
+  const { voice = defaultNarrationVoice(), lines } = request.body || {};
   if (typeof voice !== 'string' || !Object.hasOwn(voicePresets, voice) || !lines || typeof lines !== 'object' || Array.isArray(lines)) return response.status(400).json({ error: '口播内容或音色不合法。' });
   if (Object.keys(lines).length !== job.storyboard.shots.length || !job.storyboard.shots.every((shot) => Object.hasOwn(lines, shot.id) && validSpeech(normalizeSpeech(lines[shot.id])) && typeof lines[shot.id] === 'string' && lines[shot.id].length <= 120)) return response.status(400).json({ error: '口播必须与原分镜一一对应，每段不超过 120 字。' });
   const shots = job.storyboard.shots.map((shot) => ({ ...shot, voiceover: normalizeSpeech(lines[shot.id]) }));
   if (!shots.some((shot) => shot.voiceover)) return response.status(400).json({ error: '至少填写一段口播。' });
-  if (!narrationStatus().available) return response.status(503).json({ error: '本机的高质量配音模型未安装。' });
+  if (!voiceInstalled(voice)) return response.status(503).json({ error: '所选配音音色暂不可用。' });
   const id = crypto.randomUUID();
   runningExports.add(job.id);
   let temp;
@@ -1138,9 +1514,12 @@ app.post('/api/jobs/:id/narration', async (request, response) => {
     temp = await fs.mkdtemp(path.join(storageRoot, 'render-redub-'));
     const narration = await prepareNarration(shots, temp, { voice, strict: true });
     if (!narration.audioPath) return response.status(422).json({ error: narration.warnings.join(' ') || '未能生成口播，请精简文案后重试。' });
+    if (job.ambienceUrl) {
+      narration.audioPath = await mixSceneAudio(path.join(mediaRoot, path.basename(job.ambienceUrl)), narration.audioPath, temp);
+    }
     const outputs = {};
     const captionsName = `${job.id}-voice-${id}.vtt`;
-    const formats = { ...job.outputs, '9:16': original };
+    const formats = { ...job.outputs, [primaryFormat(job)]: original };
     const outputFiles = [];
     for (const [name, base] of Object.entries(formats)) {
       if (!Object.hasOwn(outputFormats, name)) continue;
@@ -1151,7 +1530,7 @@ app.post('/api/jobs/:id/narration', async (request, response) => {
     }
     await fs.copyFile(narration.captionPath, path.join(temp, captionsName));
     for (const file of [...outputFiles, captionsName]) await fs.rename(path.join(temp, file), path.join(mediaRoot, file));
-    const version = { id, voice, provider: narrationProvider, createdAt: new Date().toISOString(), elapsedMs: Date.now() - started, cues: narration.cues, warnings: narration.warnings, outputs };
+    const version = { id, voice, provider: narration.provider, createdAt: new Date().toISOString(), elapsedMs: Date.now() - started, cues: narration.cues, warnings: narration.warnings, outputs };
     await updateJob(job, { narrationVersions: [...(job.narrationVersions || []), version] });
     return response.status(201).json({ job: publicJob(job), version });
   } catch (error) {
@@ -1173,16 +1552,18 @@ app.post('/api/plan', async (request, response) => {
   try {
     const product = normalizeProduct(request.body?.product || request.body);
     const duration = Number(request.body?.duration);
+    const outputFormat = readOutputFormat(request.body?.outputFormat);
     const proposal = request.body?.proposal == null ? null : normalizeProposal(request.body.proposal);
-    if (proposal && duration !== actionCutSeconds) throw new Error('创意提案适用于 8 秒广告。');
-    const asset = duration === actionCutSeconds && request.body?.assetId ? await assets.load(request.body.assetId) : null;
-    if (duration === actionCutSeconds && request.body?.assetId && !asset) throw new Error('所选商品参考图不存在。');
+    if (proposal && !adDurations.includes(duration)) throw new Error('请选择有效的视频时长。');
+    const asset = request.body?.assetId ? await assets.load(request.body.assetId) : null;
+    if (request.body?.assetId && !asset) throw new Error('所选商品参考图不存在。');
     const reference = asset ? assets.imagePath(asset.id) : sampleImage;
-    const result = await planStoryboard(product, request.body?.strategy, [15, actionCutSeconds].includes(duration) ? duration : 7, reference, creativeModel === h3, proposal);
-    if (creativeModel === wan14 && isActionCut(result.storyboard)) {
+    const result = await planStoryboard(product, request.body?.strategy, adDurations.includes(duration) ? duration : 7, reference, videoModel === h3, proposal, true, outputFormat);
+    if (videoModel === wan14 && isActionCut(result.storyboard)) {
       for (const shot of result.storyboard.shots) delete shot.reference_mode;
     }
-    if ((proposal || product.creativeGoal) && (result.source !== 'gpt' || result.visualFallbackShots?.length)) {
+    const offlinePreset = request.body?.goalIsPreset === true && plannerState.status !== 'ready' && result.source === 'editable_template';
+    if ((proposal || (product.creativeGoal && !offlinePreset)) && (result.source !== 'gpt' || result.visualFallbackShots?.length)) {
       return response.status(502).json({ error: '未能按广告目标生成完整的画面指令。请重试，或清空目标后使用普通分镜。' });
     }
     return response.json({ ...result, plan: storyboardToScenes(result.storyboard), selectedProposal: proposal });
@@ -1194,14 +1575,46 @@ app.post('/api/plan', async (request, response) => {
 app.post('/api/creative-proposals', async (request, response) => {
   try {
     const product = normalizeProduct(request.body?.product || request.body);
+    const duration = Number(request.body?.duration ?? actionCutSeconds);
+    const outputFormat = readOutputFormat(request.body?.outputFormat);
+    if (!adDurations.includes(duration)) throw new Error('请选择有效的视频时长。');
     const asset = request.body?.assetId ? await assets.load(request.body.assetId) : null;
     if (request.body?.assetId && !asset) throw new Error('所选商品参考图不存在。');
     const reference = asset ? assets.imagePath(asset.id) : sampleImage;
     if (plannerState.status !== 'ready') return response.status(503).json({ error: '创意提案需要先接通 GPT。', planner: plannerState });
-    const result = await proposeCreatives(askPlanner, product, reference);
-    return response.json({ ...result, model: planner.modelId, reasoningEffort: planner.reasoningEffort });
+    const result = await proposeCreatives(askPlanner, product, reference, duration, outputFormat, videoModel === h3);
+    const brandFilm = videoModel === h3 && duration === 15;
+    const proposals = result.proposals.map((proposal) => ({
+      ...proposal,
+      beats: creativePreviewShots(duration, brandFilm, proposal, product),
+    }));
+    return response.json({ ...result, proposals, model: planner.modelId, reasoningEffort: planner.reasoningEffort });
   } catch (error) {
     response.status(400).json({ error: error.message });
+  }
+});
+
+app.post('/api/creative-preview/narration', async (request, response) => {
+  const { duration, voiceover } = request.body || {};
+  const text = normalizeSpeech(voiceover);
+  if (!adDurations.includes(duration) || !validSpeech(voiceover) || !/\p{Script=Han}/u.test(text) ||
+      [...text.replace(/[^\p{L}\p{N}]/gu, '')].length > 12) {
+    return response.status(400).json({ error: '预演需要一句不超过 12 字的中文旁白。' });
+  }
+  const voice = defaultNarrationVoice();
+  if (!voiceInstalled(voice)) return response.status(503).json({ error: '旁白服务暂不可用。' });
+  const temp = await fs.mkdtemp(path.join(storageRoot, 'render-creative-preview-'));
+  try {
+    const beats = creativePreviewShots(duration, videoModel === h3 && duration === 15, { voiceover: text }, {});
+    const narration = await prepareNarration(beats, temp, { voice, strict: true });
+    if (!narration.audioPath) return response.status(422).json({ error: '旁白超过分镜时长。' });
+    const audio = await fs.readFile(narration.audioPath);
+    return response.set('Cache-Control', 'no-store').type('audio/wav').send(audio);
+  } catch (error) {
+    console.error('创意预演配音失败：', error.message);
+    return response.status(502).json({ error: '暂时无法生成预演旁白。' });
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
   }
 });
 
@@ -1210,20 +1623,19 @@ function normalizeSeed(value) {
   return Number.isInteger(seed) && seed > 0 && seed < 2 ** 31 ? seed : crypto.randomInt(1, 2 ** 31 - 1);
 }
 
-function createJob({ product, storyboard, mode, narrationEnabled, seed, asset, batchId, pairedRunId, strategy, requestedDuration }) {
+function createJob({ product, storyboard, mode, narrationEnabled, seed, asset, batchId, pairedRunId, strategy, requestedDuration, outputFormat }) {
   const date = new Date().toISOString();
-  const actionCut = isActionCut(storyboard) || (!storyboard && requestedDuration === actionCutSeconds);
-  const model = actionCut ? creativeModel : null;
+  const narrationVoice = defaultNarrationVoice();
   return {
     id: crypto.randomUUID(), status: 'queued', stage: 'queued', progress: 0,
-    message: pendingJobs.length || activeJob ? '加入 GPU 任务队列…' : '准备制作广告短片…',
+    message: pendingJobs.length || activeJob ? '已排队，等待制作…' : '准备制作广告短片…',
     createdAt: date, updatedAt: date, product, storyboard,
     prompt: storyboard?.shots.find((shot) => shot.kind === 'wan')?.visual_prompt,
-    mode, narrationEnabled, narrationVoice, narrationEngine: narrationModelId, revisionPolicy, referencePolicy, renderPolicy: softMattePolicy, seed,
-    profile: model?.profile || (actionCut ? { ...profile, frames: 97 } : profile),
+    mode, narrationEnabled, narrationVoice, narrationEngine: narrationEngine(narrationVoice).id, revisionPolicy, referencePolicy, renderPolicy: softMattePolicy, titlePolicy, seed,
+    outputFormat, profile: generationProfile(videoModel.profile, outputFormat), motionPolicy: fullMotionPolicy,
     logs: [], attempts: [],
     referencePath: asset ? assets.imagePath(asset.id) : sampleImage, assetId: asset?.id, batchId, pairedRunId, strategy, requestedDuration,
-    model: model?.name || wanModel, plannerModel: planner.modelId, timings: { queuedAt: date },
+    model: videoModel.name, plannerModel: planner.modelId, timings: { queuedAt: date },
   };
 }
 
@@ -1269,6 +1681,86 @@ app.post('/api/assets', withReferenceUpload, async (request, response) => {
   } catch (error) { return response.status(400).json({ error: error.message }); }
 });
 
+await mountImageJobs(app, {
+  directory: path.join(storageRoot, 'image-jobs'),
+  assets,
+  sampleImage,
+  comfyUrl,
+  connect: async () => {
+    if (!await probeComfy()) await startWorkerBoot();
+  },
+  planOpeningFrame: async (job, source, continuityPath) => {
+    if (plannerState.status !== 'ready') throw new Error('GPT 尚未就绪，请稍后重试首帧。');
+    const crop = continuityPath ? {
+      type: ['object', 'null'],
+      properties: Object.fromEntries(['x', 'y', 'width', 'height'].map((key) => [key, { type: 'integer', minimum: 0, maximum: 1000 }])),
+      required: ['x', 'y', 'width', 'height'],
+      additionalProperties: false,
+    } : null;
+    const fields = { prompt: { type: 'string' }, ...(crop && { crop }) };
+    const result = await askPlanner({
+      system: 'Convert a video shot direction to an English prompt for FLUX.2 image editing. Describe one cinematic still of the actual opening instant, before the main movement. Stage the setting, people, visible wardrobe, props and product positions. Treat any feedback as an edit to composition or appearance while preserving the opening physical state. Use the first picture for the exact product appearance. Stage the geometry and state requested for the new shot. If a second picture is present and the same person appears in the new shot, crop only their face, hair and the upper part of their outfit. Return crop as x, y, width, height on a 0–1000 coordinate scale, with top-left origin. Prefer a tight region with as little background, hands, and objects as possible. For a different person or a shot without that person, return null. Write the prompt as a description of a fresh frame in the new viewpoint, without copying the old camera. No lettering, graphics or extra product copies. Output JSON.',
+      prompt: JSON.stringify({ shotDirection: job.prompt, aspectRatio: job.format, feedback: job.feedback }),
+      imagePaths: [
+        { path: source, label: 'First image · exact product appearance' },
+        ...(continuityPath ? [{ path: continuityPath, label: 'Second image · preceding shot, match person and outfit where visible' }] : []),
+      ],
+      maxTokens: 500,
+      schema: { type: 'object', properties: fields, required: Object.keys(fields), additionalProperties: false },
+    });
+    const prompt = cleanEnglishPrompt(result.prompt);
+    if (!prompt) throw new Error('无法取得首帧构图，请重试。');
+    const region = result.crop;
+    const validCrop = region && region.x + region.width <= 1000 && region.y + region.height <= 1000
+      && region.width <= 650 && region.height <= 850;
+    return { prompt, crop: validCrop ? region : null };
+  },
+  translate: async (prompt, mode) => {
+    const response = await askPlanner({
+      system: 'Translate image generation or editing instructions into fluent English. Preserve all visual details, intentions, and any literal text requested in the image. Do not introduce any new visual elements. Return only a JSON object with field prompt.',
+      prompt: JSON.stringify({ prompt, mode }),
+      maxTokens: 750,
+      schema: { type: 'object', properties: { prompt: { type: 'string' } }, required: ['prompt'], additionalProperties: false },
+    });
+    if (typeof response?.prompt !== 'string' || !response.prompt.trim()) throw new Error('未取得英文图像指令。');
+    return response.prompt.trim();
+  },
+});
+
+app.post('/api/assets/:id/brief', async (request, response) => {
+  const asset = await assets.load(request.params.id);
+  if (!asset) return response.status(404).json({ error: '素材不存在。' });
+  const previous = [...jobs.values()]
+    .filter((job) => job.assetId === asset.id && !job.userRevision && job.product?.name && job.product?.benefit)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+  const previousBrief = referenceProduct(previous?.product);
+  const cachedBrief = referenceProduct(asset.brief);
+  const brief = previousBrief || cachedBrief;
+  if (brief) {
+    const campaign = previous?.storyboard?.campaign;
+    const detail = brief.benefit.slice(0, 60).replace(/[。！？]+$/u, '');
+    const creativeGoal = brief.creativeGoal || cachedBrief?.creativeGoal ||
+      safeText(campaign?.story_turn || campaign?.creative_concept, 120) ||
+      `从一次日常使用动作切入，拍出${brief.name}，用特写突出${detail}。`;
+    return response.json({ product: { ...brief, creativeGoal }, source: previousBrief ? 'history' : 'image' });
+  }
+  if (plannerState.status !== 'ready') return response.status(503).json({ error: 'GPT 识图暂时不可用。可以重试或手动填写。' });
+  if (!pendingAssetBriefs.has(asset.id)) {
+    const work = suggestReferenceProduct(askPlanner, assets.imagePath(asset.id)).then(async (product) => {
+      await assets.saveBrief(asset, product);
+      return product;
+    }).finally(() => pendingAssetBriefs.delete(asset.id));
+    pendingAssetBriefs.set(asset.id, work);
+  }
+  try {
+    const product = await pendingAssetBriefs.get(asset.id);
+    return response.json({ product, source: 'image' });
+  } catch (error) {
+    console.error('生成素材预设失败：', error.message);
+    return response.status(502).json({ error: '这张图的预设生成失败。可以重试或手动填写。' });
+  }
+});
+
 function publicBatchList() {
   const batches = new Map();
   for (const job of [...jobs.values()].reverse()) {
@@ -1279,7 +1771,7 @@ function publicBatchList() {
       batches.set(job.batchId, batch);
     }
     const { id, status, stage, progress, message, error, compositionWarning, product, assetId, videoUrl, fileName, needsReview } = job;
-    batch.jobs.unshift({ id, status, stage, progress, message, error, compositionWarning, name: product.name, assetId, videoUrl, fileName, needsReview });
+    batch.jobs.unshift({ id, status, stage, progress, message, error, compositionWarning, name: product.name, assetId, videoUrl, fileName, needsReview, outputFormat: primaryFormat(job) });
   }
   return [...batches.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 15);
 }
@@ -1289,6 +1781,7 @@ app.get('/api/batches', (_request, response) => response.json({ batches: publicB
 app.post('/api/batches', async (request, response) => {
   try {
     const { items, mode = 'audit', narration = true, duration = 15, strategy = 'daily' } = request.body || {};
+    const outputFormat = readOutputFormat(request.body?.outputFormat);
     if (!Array.isArray(items) || items.length < 2 || items.length > 8) throw new Error('一次批量制作需要 2–8 件商品。');
     if (!['audit', 'baseline'].includes(mode) || ![7, 15].includes(duration) || typeof narration !== 'boolean') throw new Error('批量任务的模式、时长或旁白设置无效。');
     if (serviceState.status !== 'ready' || (mode === 'audit' && plannerState.status !== 'ready')) return response.status(503).json({ error: '生成服务未就绪，请稍后提交。' });
@@ -1300,7 +1793,7 @@ app.post('/api/batches', async (request, response) => {
       const asset = await assets.load(item.assetId);
       if (!asset) throw new Error(`第 ${index + 1} 件商品需要选择已保存的参考图。`);
       const product = normalizeProduct({ name, benefit, audience: safeText(audience, 80) || '对该商品感兴趣的人群', callToAction: safeText(callToAction, 90) || '了解产品', tone: safeText(tone, 40) || '自然日常', hook: safeText(hook, 90) || '换个角度看这件好物', prompt: safeText(prompt, 1000) || 'Make a clear reveal of the single product in the reference. Track smoothly from a three-quarter angle toward the front, keeping the object fully in frame and its design unchanged.' });
-      jobsToQueue.push(createJob({ product, mode, narrationEnabled: narration, seed: normalizeSeed(item.seed), asset, batchId, strategy, requestedDuration: duration }));
+      jobsToQueue.push(createJob({ product, mode, narrationEnabled: narration, seed: normalizeSeed(item.seed), asset, batchId, strategy, requestedDuration: duration, outputFormat }));
     }
     await queueJobs(jobsToQueue);
     return response.status(202).json({ batchId, jobIds: jobsToQueue.map((job) => job.id) });
@@ -1311,17 +1804,17 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
   try {
     const product = normalizeProduct(JSON.parse(request.body.product || '{}'));
     const mode = request.body.mode || 'audit';
+    const outputFormat = readOutputFormat(request.body.outputFormat);
     if (!['baseline', 'audit', 'compare', 'creative-compare'].includes(mode)) throw new Error('生成策略无效。');
     const storyboard = validateBoard(JSON.parse(request.body.storyboard || 'null'));
-    const chosenService = isActionCut(storyboard) && creativeModel ? creativeServiceState : serviceState;
-    if (creativeModel === wan14 && isActionCut(storyboard) && storyboard.shots.some((shot) => shot.reference_mode === 'scene')) {
+    if (videoModel === wan14 && isActionCut(storyboard) && storyboard.shots.some((shot) => shot.reference_mode === 'scene')) {
       return response.status(400).json({ error: 'Wan 14B 图生视频需要为每个动态镜头选择起始参考图。' });
     }
-    if (chosenService.status !== 'ready') return response.status(503).json({ error: chosenService.message });
+    if (serviceState.status !== 'ready') return response.status(503).json({ error: serviceState.message });
     const detailAssetId = storyboard.shots.find((shot) => shot.id === 'detail')?.reference_asset_id;
     if (detailAssetId && !(await assets.load(detailAssetId))) throw new Error('指定的特写参考图不存在。');
     if (product.creativeGoal && product.creativeGoal !== storyboard.campaign.objective) throw new Error('广告目标已变更，请先更新分镜。');
-    if (mode !== 'baseline' && plannerState.status !== 'ready') return response.status(503).json({ error: '闭环质检需要接通 GPT。可切换单模型基线进行测试。', planner: plannerState });
+    if (mode !== 'baseline' && plannerState.status !== 'ready') return response.status(503).json({ error: '成片质检需要 GPT 服务，请在服务恢复后重试。', planner: plannerState });
     storyboard.campaign.product_name = product.name;
     storyboard.campaign.audience = product.audience;
     storyboard.campaign.tone = product.tone;
@@ -1330,9 +1823,22 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
     if (request.file && request.body.assetId) throw new Error('上传图片和素材引用只能选择一种。');
     const asset = request.file ? (await assets.save(request.file.buffer, request.file.originalname)).asset : await assets.load(request.body.assetId);
     if (request.body.assetId && !asset) throw new Error('选中的素材不存在。');
+    const guidedShots = storyboard.shots.filter((shot) => shot.start_frame_asset_id);
+    if (guidedShots.length) {
+      if (videoModel !== h3 || mode === 'creative-compare') throw new Error('分镜首帧需要使用 H3 生成。');
+      const format = outputFormats[outputFormat];
+      await Promise.all(guidedShots.map(async (shot) => {
+        const frame = await assets.load(shot.start_frame_asset_id);
+        if (!frame || frame.width * format.height !== frame.height * format.width) {
+          throw new Error(`「${shot.label}」的首帧不存在或画幅不一致，请重新选择。`);
+        }
+        await fs.access(assets.imagePath(frame.id));
+      }));
+      await checkVideoWorkflow({}, 'MiniMaxH3AddGuide');
+    }
     const seed = normalizeSeed(request.body.seed);
     if (mode === 'creative-compare') {
-      if (!isActionCut(storyboard) || creativeModel !== h3 || storyboard.shots.some((shot) => shot.reference_mode || shot.reference_asset_id)) {
+      if (!isActionCut(storyboard) || videoModel !== h3 || storyboard.shots.some((shot) => shot.reference_mode || shot.reference_asset_id)) {
         throw new Error('创意对照需要 H3、8 秒分镜，且所有动态镜头使用同一张商品参考图。');
       }
       const proposal = normalizeProposal(JSON.parse(request.body.proposal || 'null'));
@@ -1340,7 +1846,7 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
       if (!['daily', 'feature', 'offer'].includes(strategy)) throw new Error('创意类型无效。');
       const shared = {
         product, mode: 'audit', narrationEnabled: request.body.narration !== 'false',
-        seed, asset, pairedRunId: crypto.randomUUID(), strategy, requestedDuration: actionCutSeconds,
+        seed, asset, pairedRunId: crypto.randomUUID(), strategy, requestedDuration: actionCutSeconds, outputFormat,
       };
       const baseline = createJob(shared);
       const treatment = createJob({ ...shared, storyboard });
@@ -1358,7 +1864,7 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
     }
     const modes = mode === 'compare' ? (crypto.randomInt(2) ? ['baseline', 'audit'] : ['audit', 'baseline']) : [mode];
     const pairedRunId = modes.length === 2 ? crypto.randomUUID() : undefined;
-    const items = modes.map((strategy) => createJob({ product, storyboard, mode: strategy, narrationEnabled: request.body.narration !== 'false', seed, asset, pairedRunId }));
+    const items = modes.map((strategy) => createJob({ product, storyboard, mode: strategy, narrationEnabled: request.body.narration !== 'false', seed, asset, pairedRunId, outputFormat }));
     const key = await buildExperimentKey(items[0]);
     items.forEach((job) => { job.experimentKey = key; });
     await queueJobs(items);
@@ -1368,17 +1874,36 @@ app.post('/api/generate', withReferenceUpload, async (request, response) => {
 
 app.post('/api/jobs/:id/shot-revisions', async (request, response) => {
   const source = jobs.get(request.params.id);
-  const { shotId, feedback, voiceVersionId } = request.body || {};
+  const { shotId, feedback, voiceVersionId, actionEnd, firstFrameId, lastFrameId } = request.body || {};
   if (typeof feedback !== 'string' || !safeText(feedback, 300) || feedback.length > 300) return response.status(400).json({ error: '请填写不超过 300 字的镜头修改意见。' });
   if (!source || source.status !== 'completed' || !primaryOutput(source) || !source.referencePath) return response.status(409).json({ error: '请先完成一条广告成片。' });
   const shot = source.storyboard?.shots?.find((item) => item.id === shotId && item.kind === 'wan');
   if (!shot) return response.status(400).json({ error: '请选择原成片中的一个动态镜头。' });
+  if (actionEnd != null && (typeof actionEnd !== 'string' || actionEnd.length > 200)) return response.status(400).json({ error: '动作终点最多填写 200 字。' });
+  const availableFrames = shotReferenceFrames(source, shotId);
+  const frameGuides = {};
+  for (const [position, id] of [['first', firstFrameId], ['last', lastFrameId]]) {
+    if (id == null) continue;
+    if (source.model !== h3.name) return response.status(400).json({ error: '当前成片的生成模型不支持选帧重拍。' });
+    const frame = availableFrames.find((item) => item.id === id);
+    if (!frame) return response.status(400).json({ error: '所选参考帧已不可用，请重新选择。' });
+    frameGuides[position] = frame;
+  }
+  const hasGuides = Object.keys(frameGuides).length > 0;
   const voiceVersion = voiceVersionId && source.narrationVersions?.find((item) => item.id === voiceVersionId);
-  if (voiceVersionId && !voiceVersion?.outputs?.['9:16']) return response.status(404).json({ error: '该配音版本没有可用的竖屏成片。' });
-  const revisionService = creativeModel?.name === source.model ? creativeServiceState : serviceState;
-  if (revisionService?.status !== 'ready' || plannerState.status !== 'ready') return response.status(503).json({ error: '视频生成或 GPT 服务尚未就绪，请稍后重试。' });
+  const outputFormat = primaryFormat(source);
+  if (voiceVersionId && !voiceVersion?.outputs?.[outputFormat]) return response.status(404).json({ error: '该配音版本没有可用的主画幅成片。' });
+  if (serviceState.status !== 'ready' || plannerState.status !== 'ready') return response.status(503).json({ error: '视频生成或 GPT 服务尚未就绪，请稍后重试。' });
   try {
-    const sourceOutput = voiceVersion ? voiceVersion.outputs['9:16'] : primaryOutput(source);
+    if (hasGuides) {
+      try {
+        await checkVideoWorkflow({}, 'MiniMaxH3AddGuide');
+        await Promise.all(Object.values(frameGuides).map((frame) => fs.access(path.join(mediaRoot, frame.url.slice('/media/'.length)))));
+      } catch {
+        return response.status(409).json({ error: '帧引导节点或参考帧不可用，请检查服务并重新选择。' });
+      }
+    }
+    const sourceOutput = voiceVersion ? voiceVersion.outputs[outputFormat] : primaryOutput(source);
     const storyboard = validateBoard(structuredClone(source.storyboard));
     const originals = storyboard.shots.filter((item) => item.kind === 'wan').map((item) => {
       const selected = source.selectedShots?.find((entry) => entry.shotId === item.id);
@@ -1386,17 +1911,21 @@ app.post('/api/jobs/:id/shot-revisions', async (request, response) => {
     });
     if (originals.some((attempt) => !attempt?.videoUrl)) return response.status(409).json({ error: '原成片的镜头素材不完整。' });
     const original = originals.find((attempt) => attempt.shotId === shotId);
+    const nextFrame = availableFrames.find((frame) => frame.order === shot.order + 1);
+    const nextFrameAvailable = nextFrame && await fs.access(path.join(mediaRoot, nextFrame.url.slice('/media/'.length))).then(() => true, () => false);
     const mediaPaths = [sourceOutput.videoUrl, sourceOutput.captionsUrl, ...originals.map((attempt) => attempt.videoUrl)].filter(Boolean);
     try { await Promise.all([source.referencePath, ...mediaPaths.map((url) => path.join(mediaRoot, path.basename(url)))].map((file) => fs.access(file))); }
     catch { return response.status(409).json({ error: '原成片、字幕或镜头文件已找不到，无法保留原素材。' }); }
     if (voiceVersion) for (const item of storyboard.shots) item.voiceover = voiceVersion.cues.find((cue) => cue.shotId === item.id)?.text || '';
-    const job = createJob({ product: structuredClone(source.product), storyboard, mode: 'audit', narrationEnabled: Boolean(voiceVersion || source.narrationEnabled), seed: normalizeSeed(null) });
+    const job = createJob({ product: structuredClone(source.product), storyboard, mode: 'audit', narrationEnabled: Boolean(voiceVersion || source.narrationEnabled), seed: normalizeSeed(null), outputFormat });
     Object.assign(job, {
-      referencePath: source.referencePath, assetId: source.assetId, profile: source.profile || profile, model: source.model || wanModel,
-      conditioning: source.conditioning, detailConditioning: source.detailConditioning, referencePolicy: source.referencePolicy, renderPolicy: source.renderPolicy,
+      referencePath: source.referencePath, assetId: source.assetId, profile: source.profile || profile, model: source.model || wanModel, motionPolicy: source.motionPolicy,
+      conditioning: source.conditioning, detailConditioning: source.detailConditioning, referencePolicy: source.referencePolicy, renderPolicy: source.renderPolicy, titlePolicy: source.titlePolicy,
       narration: voiceVersion || source.narration, narrationVoice: voiceVersion?.voice || source.narrationVoice,
+      narrationEngine: voiceVersion ? narrationEngine(voiceVersion.voice).id : source.narrationEngine,
+      ambienceUrl: source.ambienceUrl,
       attempts: originals.filter((attempt) => attempt.shotId !== shotId).map((attempt, index) => ({ ...structuredClone(attempt), number: index + 1, reused: true })),
-      userRevision: { sourceJobId: source.id, shotId, shotLabel: shot.label, feedback: safeText(feedback, 300), originalPrompt: original.prompt || shot.visual_prompt, originalClipUrl: original.videoUrl, sourceOutput },
+      userRevision: { sourceJobId: source.id, shotId, shotLabel: shot.label, feedback: safeText(feedback, 300), actionEnd: safeText(actionEnd, 200) || undefined, frameGuides: hasGuides ? frameGuides : undefined, nextFrame: nextFrameAvailable ? nextFrame : undefined, originalPrompt: original.prompt || shot.visual_prompt, originalClipUrl: original.videoUrl, sourceOutput, adoption: 'candidate' },
     });
     await queueJobs([job]);
     return response.status(202).json({ job: publicJob(job) });
@@ -1406,8 +1935,22 @@ app.post('/api/jobs/:id/shot-revisions', async (request, response) => {
   }
 });
 
+app.post('/api/jobs/:id/apply-shot-revision', async (request, response) => {
+  const job = jobs.get(request.params.id);
+  const output = primaryOutput(job);
+  if (job?.status !== 'completed' || !job.userRevision || !output?.videoUrl) {
+    return response.status(409).json({ error: '重拍候选成片尚未就绪。' });
+  }
+  try { await fs.access(path.join(mediaRoot, path.basename(output.videoUrl))); }
+  catch { return response.status(409).json({ error: '候选成片文件不存在。' }); }
+  if (job.userRevision.adoption !== 'applied') {
+    await updateJob(job, { userRevision: { ...job.userRevision, adoption: 'applied', appliedAt: new Date().toISOString() }, message: '已采用重拍镜头' });
+  }
+  return response.json({ job: publicJob(job) });
+});
+
 app.post('/api/reconnect', (_request, response) => {
-  serviceState = { status: 'starting', message: '正在重新连接 Wan 服务…', gpu: null, error: null };
+  serviceState = { status: 'starting', message: '正在重新连接视频生成服务…', gpu: null, error: null };
   void startWorkerBoot();
   queuePlannerStart();
   response.status(202).json({ status: 'starting' });
@@ -1417,7 +1960,7 @@ app.use(express.static(path.join(appRoot, 'dist')));
 app.get('/blind/:id', (_request, response) => response.sendFile(path.join(appRoot, 'dist', 'index.html')));
 
 app.listen(apiPort, '127.0.0.1', () => {
-  console.log(`Ad Studio API listening at http://127.0.0.1:${apiPort}`);
+  console.log(`${brandName} · http://127.0.0.1:${apiPort}`);
   void startWorkerBoot();
   queuePlannerStart();
 });

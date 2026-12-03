@@ -3,12 +3,16 @@ import sharp from 'sharp';
 export function createPlannerClient({ baseUrl, modelId, reasoningEffort, token }) {
   async function request(route, timeout, body) {
     if (!token) throw new Error('请在 .env 中设置 PLANNER_API_KEY。');
-    const response = await fetch(new URL(route, baseUrl), {
+    const send = () => fetch(new URL(route, baseUrl), {
       method: body ? 'POST' : 'GET',
       headers: { Authorization: `Bearer ${token}`, ...(body && { 'Content-Type': 'application/json' }) },
       body: body && JSON.stringify(body),
       signal: AbortSignal.timeout(timeout),
       redirect: 'error',
+    });
+    const response = await send().catch((error) => {
+      if (!(error instanceof TypeError) || error.message !== 'fetch failed') throw error;
+      return send();
     });
     if (!response.ok) throw new Error(`GPT 接口返回 HTTP ${response.status}。`);
     return response.json();

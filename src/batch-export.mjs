@@ -1,5 +1,10 @@
-export const batchFormats = { '9:16': '竖屏 · 9:16', '1:1': '方形 · 1:1', '16:9': '横屏 · 16:9' };
+import { brandName } from '../protocol/brand.mjs';
+
+import { outputFormats } from '../protocol/presentation.mjs';
+
+export const batchFormats = Object.fromEntries(Object.entries(outputFormats).map(([ratio, { label }]) => [ratio, label]));
 export const deliverableJobs = (batch) => batch?.jobs.filter((job) => job.status === 'completed' && job.videoUrl && !job.compositionWarning) || [];
+export const batchArchiveName = (id, ratio) => `${brandName}-${id.slice(0, 8)}-${ratio}.zip`;
 
 function fileStem(name) {
   const cleaned = String(name || '').normalize('NFC').replace(/[\\/:*?"<>|\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
@@ -61,7 +66,7 @@ export async function createBatchArchive({ batch, format, onProgress = () => {},
   const { zipSync } = await import('fflate');
   return {
     data: zipSync(entries, { level: 0 }),
-    name: `MarketFilm-${batch.id.slice(0, 8)}-${ratio}.zip`,
+    name: batchArchiveName(batch.id, ratio),
     count: jobs.length,
     captionCount,
   };

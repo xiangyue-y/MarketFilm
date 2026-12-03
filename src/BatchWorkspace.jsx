@@ -1,10 +1,13 @@
+import { defaultOutputFormat, primaryFormat } from '../protocol/presentation.mjs';
+import { defaultAdDuration } from '../protocol/storyboard.mjs';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDownToLine, ChevronRight, ImagePlus, LoaderCircle, Package, Plus, Trash2 } from 'lucide-react';
 import { batchFormats, createBatchArchive, deliverableJobs } from './batch-export.mjs';
+import { progressPercent } from './ui.jsx';
 
 const newRow = () => ({ id: crypto.randomUUID(), assetId: '', name: '', benefit: '', audience: '', callToAction: '' });
 const terminal = (status) => ['completed', 'failed'].includes(status);
-const statusLabel = (job) => job.status === 'failed' ? '失败' : job.compositionWarning ? '合成异常' : job.needsReview && job.status === 'completed' ? '待复核' : job.status === 'completed' ? '完成' : job.status === 'queued' ? '排队中' : `${job.progress || 0}%`;
+const statusLabel = (job, progress) => job.status === 'failed' ? '失败' : job.compositionWarning ? '合成异常' : job.needsReview && job.status === 'completed' ? '待复核' : job.status === 'completed' ? '完成' : job.status === 'queued' ? '排队中' : `${progress}%`;
 
 async function requestJson(url, options) {
   const response = await fetch(url, options);
@@ -26,9 +29,10 @@ export default function BatchWorkspace({ active, ready, plannerReady, onOpenRun,
   const [submitting, setSubmitting] = useState(false);
   const [opening, setOpening] = useState('');
   const [mode, setMode] = useState('audit');
-  const [duration, setDuration] = useState(15);
+  const [duration, setDuration] = useState(defaultAdDuration);
+  const [outputFormat, setOutputFormat] = useState(defaultOutputFormat);
   const [narration, setNarration] = useState(true);
-  const [deliveryFormat, setDeliveryFormat] = useState('9:16');
+  const [deliveryChoice, setDeliveryChoice] = useState(null);
   const [deliveryBusy, setDeliveryBusy] = useState(false);
   const [deliveryStatus, setDeliveryStatus] = useState(null);
   const input = useRef(null);
@@ -54,6 +58,7 @@ export default function BatchWorkspace({ active, ready, plannerReady, onOpenRun,
   const done = batch?.jobs.filter((job) => terminal(job.status)).length || 0;
   const exportable = deliverableJobs(batch);
   const reviewCount = exportable.filter((job) => job.needsReview).length;
+  const deliveryFormat = deliveryChoice?.batchId === batch?.id && deliveryChoice?.format || (batch?.jobs[0] ? primaryFormat(batch.jobs[0]) : defaultOutputFormat);
   const exportStatus = deliveryStatus?.batchId === batch?.id && deliveryStatus?.format === deliveryFormat ? deliveryStatus : null;
   const editable = !uploading && !submitting && !deliveryBusy;
   const valid = rows.every((row) => row.name.trim() && row.benefit.trim() && row.assetId);
@@ -85,7 +90,7 @@ export default function BatchWorkspace({ active, ready, plannerReady, onOpenRun,
     try {
       const result = await requestJson('/api/batches', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ mode, duration, narration, items: rows.map(({ assetId, name, benefit, audience, callToAction }) => ({ assetId, product: { name, benefit, audience, callToAction } })) }),
+        body: JSON.stringify({ mode, duration, outputFormat, narration, items: rows.map(({ assetId, name, benefit, audience, callToAction }) => ({ assetId, product: { name, benefit, audience, callToAction } })) }),
       });
       setCurrentBatchId(result.batchId);
       await loadBatches();
@@ -141,7 +146,7 @@ export default function BatchWorkspace({ active, ready, plannerReady, onOpenRun,
         </fieldset>;
       })}</div>
       <button className="button button-secondary batch-add" type="button" disabled={rows.length >= 8 || !editable} onClick={() => setRows((current) => [...current, newRow()])}><Plus size={15} />添加商品</button>
-      <div className="batch-actions"><label className="field-label">时长<select value={duration} disabled={!editable} onChange={(event) => setDuration(Number(event.target.value))}><option value={7}>7 秒</option><option value={15}>15 秒</option></select></label><label className="field-label">策略<select value={mode} disabled={!editable} onChange={(event) => setMode(event.target.value)}><option value="audit">质检闭环</option><option value="baseline">单向基线</option></select></label><label className="batch-voice"><input type="checkbox" checked={narration} disabled={!editable} onChange={(event) => setNarration(event.target.checked)} />旁白与字幕</label><button className="button button-primary" disabled={!editable || !valid || !ready || (mode === 'audit' && !plannerReady)} type="submit">{submitting ? '正在提交' : `生成 ${rows.length} 条短片`}</button></div>
+      <div className="batch-actions"><label className="field-label">视频时长<select value={duration} disabled={!editable} onChange={(event) => setDuration(Number(event.target.value))}><option value={7}>7 秒</option><option value={15}>15 秒</option></select></label><label className="field-label">画幅比例<select value={outputFormat} disabled={!editable} onChange={(event) => setOutputFormat(event.target.value)}>{Object.entries(batchFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="field-label">策略<select value={mode} disabled={!editable} onChange={(event) => setMode(event.target.value)}><option value="audit">质检闭环</option><option value="baseline">单向基线</option></select></label><label className="batch-voice"><input type="checkbox" checked={narration} disabled={!editable} onChange={(event) => setNarration(event.target.checked)} />旁白与字幕</label><button className="button button-primary" disabled={!editable || !valid || !ready || (mode === 'audit' && !plannerReady)} type="submit">{submitting ? '正在提交' : `生成 ${rows.length} 条短片`}</button></div>
       {message && <p className={failure ? 'batch-notice warning-copy' : 'batch-notice'} role="status">{message}</p>}
     </form>
     <section className="batch-progress sidebar-panel" aria-label="批量任务进度">
@@ -150,9 +155,17 @@ export default function BatchWorkspace({ active, ready, plannerReady, onOpenRun,
       {batch ? <><label className="field-label">查看批次<select disabled={deliveryBusy} value={batch.id} onChange={(event) => setCurrentBatchId(event.target.value)}>{batches.map((item) => <option key={item.id} value={item.id}>{new Date(item.createdAt).toLocaleString('zh-CN')} · {item.jobs.length} 件商品</option>)}</select></label>
       <div className="batch-delivery">
         <div className="batch-delivery-heading"><span className="batch-delivery-icon"><Package size={17} aria-hidden="true" /></span><div><h3>批量导出</h3><p>{exportable.length ? `${exportable.length}/${batch.jobs.length} 条可导出${reviewCount ? `，${reviewCount} 条待复核` : ''}。已重配音的成片会使用最新版本。` : '成片就绪后，可按画幅打包视频及已有字幕。'}</p></div></div>
-        <div className="batch-delivery-controls"><label className="field-label">导出画幅<select value={deliveryFormat} disabled={deliveryBusy || !exportable.length} onChange={(event) => setDeliveryFormat(event.target.value)}>{Object.entries(batchFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><button className="button button-primary" type="button" disabled={deliveryBusy || submitting || !exportable.length} onClick={downloadBatch}>{deliveryBusy ? <LoaderCircle size={15} aria-hidden="true" className="spin" /> : <ArrowDownToLine size={15} aria-hidden="true" />}{deliveryBusy ? '正在导出' : '下载 ZIP'}</button></div>
+        <div className="batch-delivery-controls"><label className="field-label">导出画幅比例<select value={deliveryFormat} disabled={deliveryBusy || !exportable.length} onChange={(event) => setDeliveryChoice({ batchId: batch.id, format: event.target.value })}>{Object.entries(batchFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><button className="button button-primary" type="button" disabled={deliveryBusy || submitting || !exportable.length} onClick={downloadBatch}>{deliveryBusy ? <LoaderCircle size={15} aria-hidden="true" className="spin" /> : <ArrowDownToLine size={15} aria-hidden="true" />}{deliveryBusy ? '正在导出' : '下载 ZIP'}</button></div>
         <div role="status" className={exportStatus?.error ? 'warning-copy' : undefined}>{exportStatus?.text}</div>
-      </div><div className="batch-job-list">{batch.jobs.map((job) => <article className="batch-job" key={job.id}><div className="batch-job-title"><strong>{job.name}</strong><span className={`batch-job-status ${job.status}`}>{statusLabel(job)}</span></div><progress className="process-progress" aria-label={`${job.name} 进度`} value={job.progress || 0} max="100" /><p>{job.error || job.compositionWarning || job.message}</p><div className="batch-job-actions"><button className="text-button" type="button" disabled={Boolean(opening)} onClick={() => openJob(job.id)}>{opening === job.id ? <LoaderCircle size={14} className="spin" /> : <ChevronRight size={14} />}查看过程</button>{job.videoUrl && !job.compositionWarning && <a className="text-button" href={job.videoUrl} download={job.fileName}><ArrowDownToLine size={14} />下载</a>}</div></article>)}</div></> : <p className="batch-notice">{loading ? '正在读取…' : '暂无批次。提交后可在这里查看每件商品的进度。'}</p>}
+      </div><div className="batch-job-list">{batch.jobs.map((job) => {
+        const progress = progressPercent(job.progress);
+        return <article className="batch-job" key={job.id}>
+          <div className="batch-job-title"><strong>{job.name}</strong><span className={`batch-job-status ${job.status}`}>{statusLabel(job, progress)}</span></div>
+          <progress className="process-progress" aria-label={`${job.name} 进度`} value={progress} max="100" />
+          <p>{job.error || job.compositionWarning || job.message}</p>
+          <div className="batch-job-actions"><button className="text-button" type="button" disabled={Boolean(opening)} onClick={() => openJob(job.id)}>{opening === job.id ? <LoaderCircle size={14} className="spin" /> : <ChevronRight size={14} />}查看过程</button>{job.videoUrl && !job.compositionWarning && <a className="text-button" href={job.videoUrl} download={job.fileName}><ArrowDownToLine size={14} />下载</a>}</div>
+        </article>;
+      })}</div></> : <p className="batch-notice">{loading ? '正在读取…' : '暂无批次。提交后可在这里查看每件商品的进度。'}</p>}
     </section>
   </main>;
 }

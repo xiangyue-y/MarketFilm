@@ -28,7 +28,17 @@ export function createAssetLibrary(directory) {
     const assets = await Promise.all(files.filter((file) => file.endsWith('.json')).map((file) => load(file.slice(0, -5))));
     return assets.filter(Boolean).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
-  async function save(buffer, originalName) {
+  async function saveBrief(asset, brief) {
+    const { id, url, ...metadata } = asset;
+    const temp = path.join(directory, `${id}-${crypto.randomUUID()}.tmp`);
+    try {
+      await fs.writeFile(temp, JSON.stringify({ ...metadata, id, brief }));
+      await fs.rename(temp, path.join(directory, `${id}.json`));
+    } finally {
+      await fs.rm(temp, { force: true });
+    }
+  }
+  async function save(buffer, originalName, generation) {
     let processed;
     try {
       const image = sharp(buffer, { failOn: 'error', limitInputPixels: 24_000_000 });
@@ -42,7 +52,7 @@ export function createAssetLibrary(directory) {
     const existing = await load(id);
     if (existing) return { asset: existing, reused: true };
     const label = cleanLabel(originalName);
-    const asset = { id, label, width: processed.info.width, height: processed.info.height, createdAt: new Date().toISOString() };
+    const asset = { id, label, width: processed.info.width, height: processed.info.height, createdAt: new Date().toISOString(), ...(generation && { generation }) };
     const tmp = `${id}-${crypto.randomUUID()}`;
     try {
       await fs.writeFile(path.join(directory, `${tmp}.png`), processed.data);
@@ -54,5 +64,5 @@ export function createAssetLibrary(directory) {
       await Promise.all(['.png', '.tmp'].map((ext) => fs.rm(path.join(directory, `${tmp}${ext}`), { force: true })));
     }
   }
-  return { load, list, save, imagePath };
+  return { load, list, save, saveBrief, imagePath };
 }

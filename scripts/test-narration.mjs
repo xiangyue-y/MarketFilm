@@ -27,6 +27,25 @@ try {
   assert.ok(captions.startsWith('WEBVTT\n'));
   assert.ok(captions.includes(shots[1].voiceover), 'captions should follow the editable voiceover rather than screen copy');
 
+  const reportedShots = [
+    { id: 'hero', label: '使用场景', start_seconds: 0, end_seconds: 4, voiceover: '整理好包，拿起北屿随行杯' },
+    { id: 'detail', label: '结果与细节', start_seconds: 4, end_seconds: 6, voiceover: '一路带上它' },
+    { id: 'cta', label: '行动引导', start_seconds: 6, end_seconds: 8, voiceover: '开启轻松通勤' },
+  ];
+  const retryDir = path.join(temp, 'reported-case');
+  await fs.mkdir(retryDir);
+  const retry = await prepareNarration(reportedShots, retryDir, { voice: 'serena', strict: true });
+  assert.deepEqual(retry.cues.map((cue) => [cue.text, cue.spoken]), reportedShots.map((shot) => [shot.voiceover, true]));
+  for (const shot of reportedShots) {
+    const { stdout } = await execFile(ffmpegPath, [
+      '-loglevel', 'error', '-ss', String(shot.start_seconds), '-i', retry.audioPath,
+      '-t', String(shot.end_seconds - shot.start_seconds), '-f', 's16le', 'pipe:1',
+    ], { encoding: 'buffer' });
+    let peak = 0;
+    for (let offset = 0; offset + 1 < stdout.length; offset += 2) peak = Math.max(peak, Math.abs(stdout.readInt16LE(offset)));
+    assert.ok(peak > 100, `${shot.id} should have audible content at its timeline position`);
+  }
+
   const silentVideo = path.join(temp, 'silent.mp4');
   const finalVideo = path.join(temp, 'final.mp4');
   await runFfmpeg(['-f', 'lavfi', '-i', 'color=c=black:s=64x64:r=24:d=7', '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-t', '7', '-y', silentVideo]);

@@ -1,4 +1,5 @@
 import { reviewMetrics } from '../protocol/blind-review.mjs';
+import { brandName } from '../protocol/brand.mjs';
 
 const cell = (value) => String(value ?? '—').replace(/[\r\n]+/g, ' ').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/[\\|`*_\[\]]/g, (char) => `\\${char}`);
 const num = (value, digits = 1) => Number.isFinite(value) ? value.toFixed(digits) : '—';
@@ -12,6 +13,7 @@ const table = (labels, rows) => [
 ].join('\n');
 
 export function experimentMarkdown(pairs, { hourlyRate, now = new Date() } = {}) {
+  if (Array.isArray(pairs)) pairs = pairs.filter((pair) => pair.method !== 'manual');
   if (!Array.isArray(pairs) || !pairs.length) throw new Error('还没有可导出的对照组。');
   const at = now.toISOString();
   const rate = hourlyRate !== '' && hourlyRate != null && Number.isFinite(Number(hourlyRate)) && Number(hourlyRate) >= 0 ? Number(hourlyRate) : null;
@@ -20,11 +22,11 @@ export function experimentMarkdown(pairs, { hourlyRate, now = new Date() } = {})
   const shared = pairs.filter((pair) => pair.method === 'shared-first-round');
   const creative = pairs.filter((pair) => pair.method === 'creative');
   const sections = [
-    '# MarketFilm 对照实验快照',
+    `# ${brandName}对照实验快照`,
     `导出时间（UTC）：${at}。含 ${pairs.length} 个对照组。`,
     `GPU 折算单价：${rate == null ? '未填写，成本列留空' : `${rate} 元/小时`}。成本 = Wan 调用时间 × 折算单价；调用含等待及传输，不代表实际 GPU 使用量、电费或账单。`,
     '## 独立运行：耗时与成本',
-    '基线和闭环冻结相同分镜与输入。「生成及交付」扣除任务中单独记录的自动分镜时间；总耗时不含本地排队。分开运行的回顾对照要与同期 A/B 分开解读；相同 Seed 也不保证两次视频生成逐帧一致。',
+    '基线和闭环冻结相同分镜与输入。「生成及交付」扣除任务中单独记录的自动分镜时间；总耗时不含工作台排队时间。分开运行的回顾对照要与同期 A/B 分开解读；相同 Seed 也不保证两次视频生成逐帧一致。',
     performance.length ? table(['对照', '质检规则', '运行安排', '总耗时 / 秒（基线 → 闭环）', '生成及交付 / 秒（基线 → 闭环；差值）', 'Wan 次数（基线 → 闭环）', 'Wan / 秒（基线 → 闭环）', '费用折算（基线 → 闭环）'], performance.map((p) => {
       const { baseline: b, audit: a } = p;
       return [pairLabel(p), cell(p.revisionPolicy || '早期规则'), p.pairedSubmission ? '同期提交' : '分开运行', `${num(b.wallSeconds)} → ${num(a.wallSeconds)}`, `${num(b.afterPlanSeconds)} → ${num(a.afterPlanSeconds)}；${delta(diff(a.afterPlanSeconds, b.afterPlanSeconds))}`, `${num(b.wanCalls, 0)} → ${num(a.wanCalls, 0)}`, `${num(b.wanSeconds)} → ${num(a.wanSeconds)}`, `${cost(b.wanSeconds)} → ${cost(a.wanSeconds)}`];

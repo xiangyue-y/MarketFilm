@@ -8,7 +8,7 @@ const validate = new Ajv({ allErrors: true, strict: false }).compile(schema);
 const statusResponse = await fetch(`${baseUrl}/api/status`);
 assert.equal(statusResponse.status, 200, 'API must be reachable');
 const status = await statusResponse.json();
-assert.equal(status.service.status, 'ready', 'Wan/ComfyUI must be ready');
+assert.equal(status.service.status, 'ready', 'The configured video model must be ready');
 assert.equal(status.planner.status, 'ready', 'GPT must be ready');
 
 const product = {
@@ -27,10 +27,17 @@ for (const duration of [7, 8, 15]) {
   assert.equal(result.model, status.planner.model);
   assert.deepEqual(result.visualFallbackShots, [], 'GPT must supply every dynamic shot prompt');
   assert.ok(validate(result.storyboard), 'plan must conform to the storyboard schema');
-  assert.ok(result.storyboard.shots.every((shot) => typeof shot.voiceover === 'string' && shot.voiceover.trim()), 'each planned shot should include editable voiceover copy');
+  const brandStory = Boolean(result.storyboard.campaign.story_turn);
+  const threeShotFilm = duration === 15 && status.videoModel === 'MiniMax H3 Ref2VA';
+  assert.ok(result.storyboard.shots.every((shot) => typeof shot.voiceover === 'string' && (brandStory || shot.voiceover.trim())), 'each planned shot should include an editable voiceover field');
+  if (duration !== 7 && status.videoModel === 'MiniMax H3 Ref2VA') {
+    assert.ok(brandStory, 'the H3 plan should describe a visible story turn');
+    assert.ok(result.storyboard.shots.filter((shot) => shot.kind === 'wan').every((shot) => typeof shot.sound_prompt === 'string'), 'the H3 plan should include editable sound direction');
+    assert.ok(['match', 'cut'].includes(result.storyboard.shots.find((shot) => shot.id === 'detail').camera_transition), 'the second shot should specify camera continuity');
+  }
   assert.equal(result.storyboard.shots.at(-1).end_seconds, duration);
   const wanShots = result.storyboard.shots.filter((shot) => shot.kind === 'wan');
-  assert.equal(wanShots.length, duration === 7 ? 1 : 2, `${duration}s plan should contain the expected number of generated clips`);
+  assert.equal(wanShots.length, duration === 7 ? 1 : threeShotFilm ? 3 : 2, `${duration}s plan should contain the expected number of generated clips`);
   if (duration === 8) {
     assert.deepEqual(result.storyboard.shots.map(({ id, start_seconds, end_seconds, kind }) => [id, start_seconds, end_seconds, kind]), [
       ['hero', 0, 4, 'wan'], ['detail', 4, 6, 'wan'], ['cta', 6, 8, 'text'],
@@ -46,8 +53,12 @@ for (const duration of [7, 8, 15]) {
   }
   if (duration === 15) {
     assert.deepEqual(result.storyboard.shots.map((shot) => shot.id), ['hook', 'hero', 'detail', 'cta']);
-    assert.notEqual(wanShots[0].visual_prompt, wanShots[1].visual_prompt, '15s generated shots should have distinct prompts');
-    assert.equal(wanShots[0].end_seconds, wanShots[1].start_seconds, 'generated shots should be continuous');
+    assert.equal(new Set(wanShots.map((shot) => shot.visual_prompt)).size, wanShots.length);
+    assert.ok(wanShots.slice(1).every((shot, index) => shot.start_seconds === wanShots[index].end_seconds));
+    if (threeShotFilm) {
+      assert.deepEqual(result.storyboard.shots.map((shot) => [shot.kind, shot.end_seconds]), [['wan', 5], ['wan', 10], ['wan', 13], ['text', 15]]);
+      assert.ok(['match', 'cut'].includes(wanShots[1].camera_transition));
+    }
   }
 }
 
@@ -83,4 +94,4 @@ if (pairKey) {
   assert.equal(baseline.experimentKey, audit.experimentKey);
 }
 
-console.log(`Smoke passed: Wan and ${status.planner.model} (${status.planner.reasoningEffort}) ready; 7s/8s/15s GPT plans valid; invalid generation rejected; ${pairKey ? 'matched A/B pair present' : 'no matched A/B pair yet'}.`);
+console.log(`Smoke passed: ${status.videoModel} and ${status.planner.model} (${status.planner.reasoningEffort}) ready; 7s/8s/15s GPT plans valid; invalid generation rejected; ${pairKey ? 'matched A/B pair present' : 'no matched A/B pair yet'}.`);

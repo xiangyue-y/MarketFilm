@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { reviewMetrics, receiptFormat, maxReviewGroups } from '../protocol/blind-review.mjs';
+import { brandName } from '../protocol/brand.mjs';
 import { renderOfflineReview, renderOfflineReviewSet } from './offline-review.mjs';
 
 const validToken = (value) => typeof value === 'string' && /^[a-f0-9]{48}$/.test(value);
@@ -43,7 +44,7 @@ function firstRoundStatus(job) {
   return job.firstRoundOutput ? 'ready' : 'available';
 }
 
-export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primaryOutput, renderFirstRound, renderOpening }) {
+export async function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primaryOutput, renderFirstRound, renderOpening }) {
   const sessionPath = (token) => path.join(evaluationsRoot, `${token}.json`);
   const votePath = (token) => path.join(evaluationsRoot, `${token}.vote.json`);
   const read = async (file) => fs.readFile(file, 'utf8').then(JSON.parse).catch((error) => {
@@ -52,6 +53,43 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
   });
   const findSession = (token) => validToken(token) ? read(sessionPath(token)) : null;
   const comparisonOutput = (job) => job?.status === 'completed' && !job.compositionWarning && primaryOutput(job);
+  const manualPath = (key) => path.join(evaluationsRoot, `comparison-${key}.json`);
+  const manualPairs = new Map();
+  for (const file of await fs.readdir(evaluationsRoot)) {
+    const key = /^comparison-([a-f0-9]{64})\.json$/.exec(file)?.[1];
+    if (!key) continue;
+    const saved = await read(manualPath(key)).catch((error) => {
+      console.error('读取自选成片对照失败', error.message);
+    });
+    if (saved) manualPairs.set(key, saved);
+  }
+
+  function savedVideos() {
+    const clips = new Map();
+    for (const job of [...jobs.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))) {
+      const original = comparisonOutput(job);
+      if (!original) continue;
+      const name = job.product.name;
+      function add(output, version, createdAt = job.createdAt) {
+        if (!output?.videoUrl) return;
+        const id = path.basename(output.videoUrl);
+        clips.set(id, { id, job, output, name, version, createdAt });
+      }
+      const version = job.userRevision ? `${job.userRevision.shotLabel || '镜头'}修改版`
+        : job.creativeComparison ? (job.creativeComparison.arm === 'baseline' ? '直接做分镜' : '先选创意')
+        : job.mode === 'baseline' ? '直接生成' : '质检成片';
+      add(original, version);
+      for (const output of Object.values(job.outputs || {})) {
+        if (output?.videoUrl !== original.videoUrl) add(output, version);
+      }
+      add(job.firstRoundOutput, '首轮成片');
+      for (const [index, voice] of (job.narrationVersions || []).entries()) {
+        for (const output of Object.values(voice.outputs || {})) add(output, `配音版 ${index + 1}`, voice.createdAt || job.createdAt);
+      }
+    }
+    return clips;
+  }
+
   function experimentPairs() {
     const grouped = new Map();
     const creativeGroups = new Map();
@@ -84,11 +122,52 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
       const key = crypto.createHash('sha256').update(`${baseline.id}:${audit.id}:creative-v1`).digest('hex');
       pairs.push({ key, inputKey: baseline.experimentKey, baseline, audit, output, method: 'creative' });
     }
-    return pairs.sort((a, b) => b.audit.createdAt.localeCompare(a.audit.createdAt));
+    if (manualPairs.size) {
+      const saved = savedVideos();
+      for (const [key, { ids, createdAt }] of manualPairs) {
+        const [left, right] = ids.map((id) => saved.get(id));
+        if (!left || !right) continue;
+        const name = left.name === right.name ? left.name : `${left.name} / ${right.name}`;
+        pairs.push({ key, name, createdAt, baseline: left.job, audit: right.job, output: { baseline: left.output, audit: right.output }, method: 'manual', clips: [left, right] });
+      }
+    }
+    return pairs.sort((a, b) => (b.createdAt || b.audit.createdAt).localeCompare(a.createdAt || a.audit.createdAt));
   }
+  const clipInfo = ({ id, job, output, name, version, createdAt }) => ({ id, name, version, createdAt, duration: job.duration, format: output.format, videoUrl: output.videoUrl });
+
+  app.get('/api/experiments/videos', (_request, response) => {
+    const videos = [...savedVideos().values()].map(clipInfo).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    response.json({ videos });
+  });
+
+  app.post('/api/experiments/manual', async (request, response) => {
+    const { ids } = request.body || {};
+    if (!Array.isArray(ids) || ids.length !== 2 || ids.some((id) => typeof id !== 'string') || ids[0] === ids[1]) {
+      return response.status(400).json({ error: '请选择两条不同的成片。' });
+    }
+    const available = savedVideos();
+    const clips = ids.map((id) => available.get(id));
+    if (clips.some((clip) => !clip) || !(await Promise.all(ids.map((id) => fs.access(path.join(mediaRoot, id)).then(() => true, () => false)))).every(Boolean)) {
+      return response.status(404).json({ error: '至少一条成片暂时无法播放，请重新选择。' });
+    }
+    const key = crypto.createHash('sha256').update(JSON.stringify(['manual-v1', ...ids])).digest('hex');
+    if (!manualPairs.has(key)) {
+      const entry = { ids, createdAt: new Date().toISOString() };
+      const temporary = path.join(evaluationsRoot, `.comparison-${crypto.randomUUID()}.tmp`);
+      try {
+        await fs.writeFile(temporary, JSON.stringify(entry), { flag: 'wx' });
+        await fs.link(temporary, manualPath(key)).catch((error) => { if (error.code !== 'EEXIST') throw error; });
+        manualPairs.set(key, await read(manualPath(key)));
+      } finally {
+        await fs.rm(temporary, { force: true });
+      }
+    }
+    response.json({ key });
+  });
+
   function publicSession(session, voted) {
     const job = jobs.get(session.order[0]);
-    return { id: session.id, voted, creative: session.creative, product: { name: job.product.name, facts: job.storyboard.campaign.source_facts || [] }, referenceUrl: `/api/blind/${session.id}/reference`, clips: ['A', 'B'].map((slot) => ({ slot, url: `/api/blind/${session.id}/clip/${slot}`, opening: session.creative ? `/api/blind/${session.id}/opening/${slot}` : undefined })) };
+    return { id: session.id, voted, creative: session.creative, manual: session.manual, ...(!session.manual && { product: { name: job.product.name, facts: job.storyboard.campaign.source_facts || [] }, referenceUrl: `/api/blind/${session.id}/reference` }), clips: ['A', 'B'].map((slot) => ({ slot, url: `/api/blind/${session.id}/clip/${slot}`, opening: session.creative ? `/api/blind/${session.id}/opening/${slot}` : undefined })) };
   }
 
   app.get('/api/experiments', async (_request, response) => {
@@ -97,9 +176,10 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
       const [vote, grading] = await Promise.all([read(votePath(id)), read(path.join(evaluationsRoot, `${id}.recall.json`))]);
       return vote && { ...vote, id, grading };
     }));
-    const pairs = experimentPairs().map(({ key, inputKey, baseline, audit, method, firstRound, output }) => {
+    const pairs = experimentPairs().map(({ key, inputKey, baseline, audit, method, firstRound, output, name, createdAt, clips }) => {
       const paired = votes.filter((vote) => vote?.key === key && vote.jobIds.baseline === baseline.id && vote.jobIds.audit === audit.id);
       const stats = (mode) => {
+        if (method === 'manual') return {};
         const job = mode === 'baseline' ? baseline : audit;
         const graded = paired.filter((vote) => vote.grading);
         const creative = method === 'creative' ? {
@@ -112,11 +192,12 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
         return { ...(method !== 'shared-first-round' ? usage(job) : {}), ...creative, means: Object.fromEntries(scores.map((metric) => [metric, average(paired.map((vote) => vote.scores[mode][metric]))])) };
       };
       return {
-        key, inputKey, method, firstRound, name: baseline.product.name, seed: baseline.seed, duration: baseline.duration, createdAt: audit.createdAt, votes: paired.length,
+        key, inputKey, method, firstRound, name: name || baseline.product.name, seed: baseline.seed, duration: clips ? undefined : baseline.duration, createdAt: createdAt || audit.createdAt, votes: paired.length,
         revisionPolicy: audit.revisionPolicy || null, pairedSubmission: Boolean(baseline.pairedRunId && baseline.pairedRunId === audit.pairedRunId),
         baseline: { ...stats('baseline'), jobId: method === 'shared-first-round' ? null : baseline.id, output: output.baseline },
         audit: { ...stats('audit'), jobId: audit.id, output: output.audit },
         winners: { baseline: paired.filter((vote) => vote.preference === 'baseline').length, audit: paired.filter((vote) => vote.preference === 'audit').length, tie: paired.filter((vote) => vote.preference === 'tie').length },
+        ...(clips && { clips: clips.map(clipInfo), notes: paired.filter((vote) => vote.note).map((vote) => ({ preference: vote.preference, text: vote.note })) }),
         ...(method === 'creative' && {
           proposal: audit.creativeComparison.proposal,
           facts: audit.storyboard.campaign.source_facts,
@@ -151,12 +232,13 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
 
   async function newSession(pair, channel) {
     const id = crypto.randomBytes(24).toString('hex');
-    const order = [pair.baseline.id, pair.audit.id];
-    if (crypto.randomInt(2)) order.reverse();
-    const videos = order.map((jobId) => path.basename(pair.output[jobId === pair.baseline.id ? 'baseline' : 'audit'].videoUrl));
+    const arms = ['baseline', 'audit'];
+    if (crypto.randomInt(2)) arms.reverse();
+    const order = arms.map((arm) => pair[arm].id);
+    const videos = arms.map((arm) => path.basename(pair.output[arm].videoUrl));
     const creative = pair.method === 'creative';
     const openings = creative ? await Promise.all(videos.map(renderOpening)) : undefined;
-    return { id, key: pair.key, order, videos, creative, openings, createdAt: new Date().toISOString(), channel };
+    return { id, key: pair.key, order, arms, videos, creative, manual: pair.method === 'manual', openings, createdAt: new Date().toISOString(), channel };
   }
   const storeSession = (session) => fs.writeFile(sessionPath(session.id), JSON.stringify(session), { flag: 'wx' });
   async function offlineMedia(sessions) {
@@ -165,9 +247,11 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
     const sizes = await Promise.all(files.map((file) => fs.stat(file).then((stat) => stat.size)));
     if (sizes.reduce((sum, size) => sum + size, 0) > 48 * 1024 * 1024) return null;
     return Promise.all(sessions.map(async (session, i) => {
-      const original = jobs.get(session.order[0]);
-      const [image, ...videos] = await Promise.all([sharp(original.referencePath).resize({ width: 800, height: 800, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 88 }).toBuffer(), ...filesBySession[i].map((file) => fs.readFile(file))]);
+      const videos = await Promise.all(filesBySession[i].map((file) => fs.readFile(file)));
       const media = videos.map((video) => `data:video/mp4;base64,${video.toString('base64')}`);
+      if (session.manual) return { id: session.id, manual: true, clips: media };
+      const original = jobs.get(session.order[0]);
+      const image = await sharp(original.referencePath).resize({ width: 800, height: 800, fit: 'inside', withoutEnlargement: true }).jpeg({ quality: 88 }).toBuffer();
       return { id: session.id, product: publicSession(session, false).product, reference: `data:image/jpeg;base64,${image.toString('base64')}`, clips: media.slice(0, 2), openings: session.creative ? media.slice(2) : undefined };
     }));
   }
@@ -182,7 +266,7 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
       return response.status(409).json({ error: '参考图或至少一条成片无法读取。请先检查样片是否可播放。' });
     }
     await Promise.all(sessions.map(storeSession));
-    return response.set('Cache-Control', 'no-store').status(201).attachment(`MarketFilm-Review-${sessions[0].id.slice(0, 8)}.html`).send(html);
+    return response.set('Cache-Control', 'no-store').status(201).attachment(`${brandName}-盲评-${sessions[0].id.slice(0, 8)}.html`).send(html);
   }
   app.post('/api/experiments/:key/blind', async (request, response) => {
     const pair = experimentPairs().find((entry) => entry.key === request.params.key);
@@ -243,7 +327,7 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
   app.get('/api/blind/:id/reference', async (request, response) => {
     const session = await findSession(request.params.id);
     const job = session && jobs.get(session.order[0]);
-    if (!job?.referencePath) return response.status(404).end();
+    if (session?.manual || !job?.referencePath) return response.status(404).end();
     return response.sendFile(job.referencePath);
   });
 
@@ -251,19 +335,20 @@ export function mountExperiments(app, { jobs, mediaRoot, evaluationsRoot, primar
     if (!session || !session.order.every((id) => jobs.has(id))) return response.status(404).json({ error: '找不到这个盲评任务。请在发出盲评的工作台导入。' });
     if ((session.channel || 'online') !== source) return response.status(400).json({ error: '该盲评任务的提交方式不匹配。' });
     const { ratings, preference, note = '', creative } = body || {};
-    if (!['A', 'B', 'tie'].includes(preference) || typeof note !== 'string' || note.length > 1000 || !['A', 'B'].every((slot) => scores.every((metric) => isScore(ratings?.[slot]?.[metric])))) return response.status(400).json({ error: '请填写两段视频的全部 1–5 分评分和偏好。' });
+    if (!['A', 'B', 'tie'].includes(preference) || typeof note !== 'string' || note.length > 1000) return response.status(400).json({ error: '请选择整体偏好，备注最多 1000 字。' });
+    if (!session.manual && !['A', 'B'].every((slot) => scores.every((metric) => isScore(ratings?.[slot]?.[metric])))) return response.status(400).json({ error: '请填写两段视频的全部 1–5 分评分。' });
     if (session.creative && !['A', 'B'].every((slot) => ['yes', 'no'].includes(creative?.[slot]?.continueWatching) &&
       typeof creative[slot].recall === 'string' && creative[slot].recall.trim() && creative[slot].recall.length <= 300)) {
       return response.status(400).json({ error: '请分别填写两条视频的续看意愿和卖点复述。' });
     }
     const jobIds = {}, mappedScores = {}, mappedCreative = {};
     const order = session.order.map((id) => jobs.get(id));
-    const arms = order.map((job) => session.creative ? job.creativeComparison.arm : job.mode);
+    const arms = session.arms || order.map((job) => session.creative ? job.creativeComparison.arm : job.mode);
     for (const [index, job] of order.entries()) {
       const arm = arms[index];
       const slot = ['A', 'B'][index];
       jobIds[arm] = job.id;
-      mappedScores[arm] = Object.fromEntries(scores.map((metric) => [metric, ratings[slot][metric]]));
+      if (!session.manual) mappedScores[arm] = Object.fromEntries(scores.map((metric) => [metric, ratings[slot][metric]]));
       if (session.creative) mappedCreative[arm] = { continueWatching: creative[slot].continueWatching, recall: creative[slot].recall.trim() };
     }
     const vote = { key: session.key, jobIds, scores: mappedScores, preference: preference === 'tie' ? 'tie' : arms[preference === 'A' ? 0 : 1], note: note.trim(), source, submittedAt: new Date().toISOString(), ...(session.creative && { creative: mappedCreative, order: arms }) };
