@@ -1,9 +1,11 @@
+import StudioComparison from './StudioComparison.jsx';
 import { outputFormats } from '../protocol/presentation.mjs';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDownToLine, ArrowUpRight, FileText, FileUp, ScanEye } from 'lucide-react';
 import { reviewMetrics as metrics, maxReviewGroups, unpackReviewReceipts } from '../protocol/blind-review.mjs';
 import { brandName } from '../protocol/brand.mjs';
 import { experimentMarkdown } from './experiment-report.mjs';
+import GlassButton from './GlassButton.jsx';
 import { SynchronizedComparison } from './VideoWorkspace.jsx';
 
 const displayed = (value) => value == null ? '—' : value.toFixed(1);
@@ -27,6 +29,18 @@ const comparisonMethods = {
     question: '先选创意能让开场更吸引人、卖点更好记吗？',
     description: '同一件商品做两条片。左片按固定的双镜结构直接策划，右片先选创意再编写分镜。',
     titles: ['直接做分镜', '先选创意'],
+  },
+  content: {
+    label: '叙事与卖点盲评',
+    question: '开场更想让人继续看吗？看完能说出什么卖点？',
+    description: '随机安排首看版本。续看意愿和卖点回忆取首看回答，两条都看过后再记录整体偏好。',
+    titles: ['左侧成片', '右侧成片'],
+  },
+  planning: {
+    label: '单模型与多模型策划',
+    question: 'GPT 分镜能让动作和故事更容易看懂吗？',
+    description: '两组共用商品参考图、种子和生成参数，均为静音版，每镜一次生成。',
+    titles: ['H3 模板分镜', 'GPT 分镜 + H3'],
   },
   manual: {
     label: '自选成片',
@@ -91,14 +105,14 @@ function RecallGrading({ pair, onSave, busy }) {
   return <details className="review-bundle">
     <summary>判读卖点复述（{pair.audit.recallGraded}/{pair.votes} 份）</summary>
     <p>确认卖点为「{pair.facts.join('、')}」。准确复述须覆盖核心信息，意思相同即可。含明显错误、只记得商品名或想不起来的判为不准确。</p>
-    {pair.recallResponses.map(({ id, answers, grading }) => <form className="recall-grading" key={id} onSubmit={(event) => {
+    {pair.recallResponses.map(({ id, answers, stories, grading }) => <form className="recall-grading" key={id} onSubmit={(event) => {
       event.preventDefault();
       const data = new FormData(event.currentTarget);
       onSave(id, ['A', 'B'].map((slot) => data.get(slot)));
     }}>
       {answers.map((answer, index) => {
         const slot = ['A', 'B'][index];
-        return <label className="field-label" key={slot}>视频 {slot}<span>{answer}</span>
+        return <label className="field-label" key={slot}>视频 {slot}<span>{answer}</span>{stories?.[index] && <small>故事复述 · {stories[index]}</small>}
           <select required name={slot} defaultValue={grading?.[index] || ''} aria-label={`视频 ${slot} 复述是否准确`}><option value="" disabled>判定复述</option><option value="correct">准确</option><option value="incorrect">不准确</option></select>
         </label>;
       })}
@@ -149,11 +163,12 @@ export function BlindReview({ token }) {
   </main>;
 }
 
-export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, canCompareCreative, generationReady, submitting, onPrepareDraft, onGenerate }) {
+export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, canCompareCreative, canComparePlanning, generationReady, submitting, onPrepareDraft, onGenerate }) {
   const [pairs, setPairs] = useState([]);
   const [videos, setVideos] = useState([]);
   const [leftId, setLeftId] = useState('');
   const [rightId, setRightId] = useState('');
+  const [contentStudy, setContentStudy] = useState(false);
   const [selectionError, setSelectionError] = useState('');
   const resultHeading = useRef(null);
   const focusResult = useRef(false);
@@ -186,7 +201,8 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
     videosByProduct.get(clip.name).push(clip);
   }
   const shared = pair?.method === 'shared-first-round';
-  const creative = pair?.method === 'creative';
+  const content = pair?.method === 'content';
+  const creative = ['creative', 'content'].includes(pair?.method);
   const manual = pair?.method === 'manual';
   const comparison = comparisonMethods[pair?.method];
   const [beforeTitle, afterTitle] = comparison?.titles || [];
@@ -212,7 +228,7 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
     setBusy('manual');
     setSelectionError('');
     try {
-      const { key } = await jsonRequest('/api/experiments/manual', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: [leftId, rightId] }) });
+      const { key } = await jsonRequest('/api/experiments/manual', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: [leftId, rightId], study: contentStudy }) });
       if (!(await load())) throw new Error('已保存对照组。成片暂时无法读取，请重试。');
       selectPair(key);
       if (key === pair?.key) resultHeading.current?.focus();
@@ -313,9 +329,10 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
   }
 
   return <main className="experiment-workspace">
-    <header className="experiment-heading">
-      <div><h2>视频对照实验</h2><p>选两条已完成的视频，看差异或发给别人盲评。</p></div>
+    <header className="journey-heading studio-page-heading">
+      <div><h1 tabIndex={-1}>实验对照</h1><p>比较两条成片，或邀请评审在隐藏版本信息的情况下打分。</p></div>
     </header>
+    <StudioComparison/>
     {loading && <p className="batch-notice" role="status">正在读取对照成片…</p>}
     {error && <p className="warning-copy" role="alert">{error}</p>}
     {!loading && !error && <section className="experiment-select-videos" aria-labelledby="manual-compare-heading">
@@ -331,7 +348,8 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
             </select>
           </label>
         )}
-        <button className="button button-primary" type="submit" disabled={Boolean(busy) || !leftId || !rightId}>{busy === 'manual' ? '正在载入…' : '对照播放'}</button>
+        <label className="narration-toggle"><input type="checkbox" checked={contentStudy} onChange={(event) => setContentStudy(event.target.checked)} />先测开场续看，再测卖点回忆</label>
+        <GlassButton type="submit" disabled={Boolean(busy) || !leftId || !rightId}>{busy === 'manual' ? '正在载入…' : '对照播放'}</GlassButton>
       </form>}
       {selectionError && <p className="warning-copy" role="alert">{selectionError}</p>}
     </section>}
@@ -362,19 +380,19 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
               {pair.votes > 0 && <span>{pair.votes} 份盲评</span>}
             </div>
             {comparison.description && <p>{comparison.description}</p>}
-            {creative && <p>选用创意 · {pair.proposal.title}</p>}
+            {pair.proposal && <p>选用创意 · {pair.proposal.title}</p>}
           </div>
-          <SynchronizedComparison key={pair.key} before={pair.baseline.output} after={pair.audit.output}
-            beforeLabel={manual ? clipLabel(pair.clips[0]) : beforeTitle} afterLabel={manual ? clipLabel(pair.clips[1]) : afterTitle} />
-          <VisualComparison key={pair.key} pair={pair} disabled={Boolean(busy)} onUpdate={load}
-            titles={manual ? pair.clips.map(clipLabel) : [beforeTitle, afterTitle]} />
+          <SynchronizedComparison key={'videos-' + pair.key} before={pair.baseline.output} after={pair.audit.output}
+            beforeLabel={pair.clips ? clipLabel(pair.clips[0]) : beforeTitle} afterLabel={pair.clips ? clipLabel(pair.clips[1]) : afterTitle} />
+          <VisualComparison key={'metrics-' + pair.key} pair={pair} disabled={Boolean(busy)} onUpdate={load}
+            titles={pair.clips ? pair.clips.map(clipLabel) : [beforeTitle, afterTitle]} />
           <div className="review-actions">
             <button className="button button-primary" disabled={Boolean(busy)} type="button" onClick={() => makeLink('offline')}><ArrowDownToLine size={16} />{busy === 'offline' ? '正在打包…' : '下载离线盲评包'}</button>
             <button className="button button-secondary" disabled={Boolean(busy)} type="button" onClick={() => makeLink('online')}><ScanEye size={16} />{busy === 'online' ? '准备中…' : '创建盲评链接'}</button>
             <button className="button button-secondary" disabled={Boolean(busy)} type="button" onClick={() => receiptInput.current?.click()}><FileUp size={16} />导入评分文件</button>
             <input ref={receiptInput} type="file" hidden multiple accept=".json,application/json" aria-label="选择离线盲评评分文件" onChange={importReceipts} />
           </div>
-          <p className="experiment-help">评审只看到 A、B。给每位评审单独生成一份。在线链接需要能访问工作台，离线包用浏览器打开，评完后把评分文件发回给你。</p>
+          <p className="experiment-help">每位评审需单独生成一份。能访问工作台时使用链接，否则发送离线包并导入对方的评分文件。</p>
           {link && <div className="experiment-link" role="status"><label className="field-label">单次盲评链接<input readOnly onFocus={(event) => event.target.select()} value={`${window.location.origin}${link}`} /></label><a className="button button-secondary" href={link} target="_blank" rel="noreferrer"><ArrowUpRight size={16} />打开盲评</a></div>}
           {report && <div role="status" className={`review-report${report.failed ? ' warning-copy' : ''}`}><p>{report.text}</p>{report.details?.length > 0 && <ul>{report.details.map((detail, index) => <li key={index}>{detail}</li>)}</ul>}</div>}
           {pair.firstRound && <div className="experiment-related">
@@ -402,9 +420,9 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
               <div className="review-heading"><strong>{title}</strong>{result.needsReview && <span>含待复核镜头</span>}</div>
               <dl className="experiment-metrics">
                 {creative ? <>
-                  <div><dt>前两秒愿意续看</dt><dd>{pair.votes ? `${result.continueCount}/${pair.votes}` : '待盲评'}</dd></div>
+                  <div><dt>前 {pair.openingSeconds || 2} 秒愿意续看</dt><dd>{result.firstViews ? `${result.continueCount}/${result.firstViews}` : '待盲评'}</dd></div>
                   <div><dt>准确复述卖点</dt><dd>{result.recallGraded ? `${result.recallCorrect}/${result.recallGraded}` : '待判读'}</dd></div>
-                  <div><dt>提案生成</dt><dd>{result.proposalSeconds == null ? '—' : `${displayed(result.proposalSeconds)} 秒`}</dd></div>
+                  {!content && <div><dt>提案生成</dt><dd>{result.proposalSeconds == null ? '—' : `${displayed(result.proposalSeconds)} 秒`}</dd></div>}
                   <div><dt>分镜策划</dt><dd>{displayed(result.storyboardSeconds)} 秒</dd></div>
                   <div><dt>生成及交付</dt><dd>{displayed(result.afterPlanSeconds)} 秒</dd></div>
                   <div><dt>视频生成含返工</dt><dd>{displayed(result.wanSeconds)} 秒</dd></div>
@@ -414,6 +432,7 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
                 </> : <>
                   {metrics.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{displayed(result.means[key])}</dd></div>)}
                   {!shared && <>
+                    {pair.method === 'planning' && <div><dt>分镜策划</dt><dd>{displayed(result.planningSeconds)} 秒</dd></div>}
                     <div><dt>单任务耗时</dt><dd>{result.wallSeconds == null ? '未完整记录' : `${displayed(result.wallSeconds)} 秒`}</dd></div>
                     <div><dt>视频生成次数</dt><dd>{result.wanCalls} 次</dd></div>
                     <div><dt>视频生成耗时</dt><dd>{displayed(result.wanSeconds)} 秒</dd></div>
@@ -440,12 +459,13 @@ export default function ExperimentWorkspace({ preferredKey, onOpenRun, draft, ca
       {draft ? <form className="journey-form" onSubmit={(event) => {
         event.preventDefault();
         const mode = event.nativeEvent.submitter?.value || 'compare';
-        if (mode === 'compare' || canCompareCreative) void onGenerate(mode, seed);
+        if (mode === 'compare' || (mode === 'creative-compare' && canCompareCreative) || (mode === 'planning-compare' && canComparePlanning)) void onGenerate(mode, seed);
       }}>
         <p>使用当前分镜生成两条成片 · {draft.name} · {draft.duration} 秒 · {outputFormats[draft.outputFormat].label}</p>
         <label className="field-label">随机种子（选填）<input type="number" min="1" max="2147483646" step="1" placeholder="留空则自动生成，两条成片共用" value={seed} onChange={(event) => setSeed(event.target.value)} /></label>
         <div className="journey-actions">
           <button className="button button-primary" type="submit" value="compare" disabled={submitting || !generationReady}>{submitting ? '正在提交…' : '对比直接生成与自动质检'}</button>
+          <button className="button button-secondary" type="submit" value="planning-compare" disabled={!canComparePlanning || submitting || !generationReady}>对比 H3 模板分镜与 GPT 策划</button>
           <button className="button button-secondary" type="submit" value="creative-compare" disabled={!canCompareCreative || submitting || !generationReady}>对比直接做分镜与先选创意</button>
         </div>
         {!canCompareCreative && <small>创意对照需要先选定创意，并使用 8 秒 H3 分镜。所有动态镜头须使用同一张商品参考图。</small>}

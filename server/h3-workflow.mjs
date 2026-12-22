@@ -20,9 +20,9 @@ export function makeH3Workflow({ jobId, uploadedImage, continuityImage, cameraTr
   }
   const direction = [
     uploadedImage && 'Use <Picture 1> for the exact product design.',
-    continuityImage && `Use <Picture ${uploadedImage ? 2 : 1}> to match the same person, hairstyle, outfit and props. ${cameraTransition === 'cut' ? 'Use this picture as an appearance reference. Stage the new camera angle, setting and action described below.' : 'Keep the camera setup and continue into the next action described below.'}`,
+    continuityImage && `Use <Picture ${uploadedImage ? 2 : 1}> to match the appearance of subjects and props explicitly present in this shot. ${cameraTransition === 'cut' ? 'Use this picture as an appearance reference. Stage the new camera angle, setting and action described below.' : 'Keep the camera setup and continue into the next action described below.'}`,
     prompt,
-    width > height && 'Compose an edge-to-edge landscape shot with a complete environment across the frame. No borders or blurred filler.',
+    'Fill the entire '+(width===height?'square':width>height?'landscape':'portrait')+' image with one continuous scene. Natural lighting across the entire frame, without borders, matte bars or blurred filler.',
     sound && `Sound design: ${sound} Diegetic sounds only, no speech, singing or music.`,
   ].filter(Boolean).join(' ');
   return {

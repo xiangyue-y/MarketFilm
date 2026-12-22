@@ -1,0 +1,264 @@
+.studio-bar {
+  min-width: 0;
+  border: 1px solid #b7c9ff26;
+  border-radius: 16px;
+  background: linear-gradient(120deg, #6682f816, #a78bfa0c 62%, #41cbbc0b);
+  padding: 15px 18px;
+  color: #e7ecff;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.studio-bar p {
+  font-size: 12px;
+  line-height: 1.65;
+  margin: 5px 0 10px;
+  color: #bfcce2;
+}
+.studio-options,
+.studio-line,
+.studio-locks {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.studio-options {
+  margin-bottom: 14px;
+}
+.studio-options p {
+  margin-bottom: 0;
+}
+.studio-locks {
+  justify-content: flex-start;
+  gap: 6px;
+}
+.studio-locks button,
+.studio-roles button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid #acc6ff29;
+  background: #17213e70;
+  color: #d4def8;
+  font-size: 12px;
+  border-radius: 10px;
+  padding: 7px 10px;
+  cursor: pointer;
+}
+.studio-locks span {
+  color: #a9bdfe;
+}
+.studio-bar button[aria-pressed='true'],
+.studio-roles button[data-live='true'] {
+  border-color: #90acfc99;
+  background: #7b99ef26;
+  color: #fff;
+}
+.studio-roles button[data-live='true'] svg {
+  color: #85f0dc;
+}
+.studio-bar button:disabled {
+  cursor: default;
+}
+.studio-roles {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: 10px 0;
+}
+.studio-roles button {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.studio-bar small,
+.studio-bar summary {
+  color: #adbee1;
+  font-size: 11px;
+}
+.studio-bar summary {
+  cursor: pointer;
+}
+.studio-bar ol {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+  max-height: 310px;
+  overflow: auto;
+}
+.studio-bar li {
+  padding: 9px 4px;
+  border-top: 1px solid #c6d2ff1c;
+}
+.studio-bar li p {
+  margin: 4px 0;
+}
+.studio-bar li[data-state='error'] b,
+.studio-bar [role='alert'] {
+  color: #ffc597;
+}
+.journey-result-info .studio-bar {
+  padding: 12px;
+}
+.journey-result-info .studio-roles button {
+  flex-direction: column;
+  padding: 8px 2px;
+}
+.studio-bar button:focus-visible,
+.studio-bar summary:focus-visible {
+  outline: 2px solid #b9caff;
+}
+@media (max-width: 650px) {
+  .studio-bar {
+    padding: 12px;
+  }
+  .studio-roles button {
+    flex-direction: column;
+    padding: 7px 2px;
+  }
+}
+.studio-choice [role='group'] {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 1px solid #acc6ff24;
+  border-radius: 13px;
+  padding: 4px;
+  background: #090f223d;
+}
+.studio-choice button {
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: #adbddb;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 9px 4px;
+}
+.studio-choice button[aria-pressed='true'] {
+  color: #f5f7ff;
+  background: linear-gradient(125deg, #8495f04d, #a097e638);
+  border-color: #b1c4ff4a;
+}
+.studio-choice p,
+.studio-choice label {
+  font-size: 12px;
+  line-height: 1.7;
+  color: #cbdaee;
+  margin: 9px 0;
+}
+.studio-choice input {
+  accent-color: #99adff;
+}
+.studio-proof {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 8px auto;
+  border-radius: 8px;
+}
+.retake-decision {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.decision-pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.decision-pair figure {
+  margin: 0;
+  min-width: 0;
+}
+.decision-pair img {
+  width: 100%;
+  aspect-ratio: 16/10;
+  object-fit: contain;
+  background: #0b1120;
+  border-radius: 8px;
+}
+.decision-pair figcaption,
+.decision-advice,
+.retake-decision small {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #c6d5ec;
+}
+.decision-pair strong {
+  display: block;
+  color: #eef3ff;
+  margin: 3px 0;
+}
+.decision-advice {
+  padding: 12px;
+  background: #7786fc14;
+  border-radius: 10px;
+}
+.decision-advice p {
+  margin: 5px 0;
+}
+.decision-advice summary {
+  cursor: pointer;
+}
+.retake-decision .text-button {
+  justify-self: start;
+}
+.decision-pair button {
+  display: block;
+  position: relative;
+  width: 100%;
+  padding: 0;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+.decision-pair button span {
+  position: absolute;
+  right: 5px;
+  bottom: 6px;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #060b19cc;
+  color: white;
+  font-size: 11px;
+}
+.decision-pair button:focus-visible {
+  outline: 2px solid #b9caff;
+}
+.studio-budget {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.studio-budget select,
+.studio-bar select {
+  padding: 6px 12px;
+  border: 1px solid #859bd555;
+  background: #142241;
+  color: #e1eaff;
+  border-radius: 9px;
+}
+.studio-budget small {
+  color: #acbcdd;
+}
+.experiment-workspace > .studio-bar > summary {
+  font-size: 14px;
+  color: #dfebff;
+}
+.studio-bar textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  margin: 8px 0;
+  border-radius: 10px;
+  color: inherit;
+  background: #0c1329;
+  border: 1px solid #8ba3d04d;
+  padding: 9px;
+}

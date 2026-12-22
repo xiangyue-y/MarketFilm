@@ -1,9 +1,19 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ImagePlus, ScanLine, Sparkles, Upload } from 'lucide-react';
+import AssetPicker, { ComparisonWipe } from './AssetPicker.jsx';
+import { Maximize2, X, ArrowRight, ImagePlus, Images, ScanLine, Sparkles } from 'lucide-react';
+import { HaloDropzone, HaloSegmented } from './cult-ui.jsx';
+import { useLiquidGlass } from './useLiquidGlass.js';
+import { GlassMediaFigure } from './GlassRail.jsx';
+import GlassButton from './GlassButton.jsx';
 
 const sampleId = 'sample';
 const pending = (job) => ['queued', 'running'].includes(job.status);
 const formats = ['16:9', '9:16', '1:1'];
+const imageModes = [
+  { value: 'library', label: <><Images size={15} aria-hidden="true" />素材库</> },
+  { value: 'generate', label: <><Sparkles size={15} aria-hidden="true" />描述生图</> },
+  { value: 'edit', label: <><ImagePlus size={15} aria-hidden="true" />修改图片</> },
+];
 
 async function readJson(route, options) {
   const response = await fetch(route, options);
@@ -21,12 +31,15 @@ function rectangle(first, second) {
 
 function ReferenceImage({ asset, selecting, protect, region, onRegion }) {
   const start = useRef(null);
+  const frame = useRef(null);
+  const label = useRef(null);
+  useLiquidGlass(frame, label, !selecting);
   function point(event) {
     const bounds = event.currentTarget.getBoundingClientRect();
     const clamp = (value) => Math.max(0, Math.min(1, value));
     return { x: clamp((event.clientX - bounds.left) / bounds.width), y: clamp((event.clientY - bounds.top) / bounds.height) };
   }
-  return <div className="image-source-frame" data-selecting={selecting}
+  return <div ref={frame} className="image-source-frame" data-selecting={selecting}
     onPointerDown={(event) => {
       if (!selecting || event.button !== 0) return;
       start.current = point(event);
@@ -44,21 +57,27 @@ function ReferenceImage({ asset, selecting, protect, region, onRegion }) {
     }}
     onPointerCancel={() => { start.current = null; onRegion(null); }}>
     <img src={asset.url} alt={asset.label} draggable={false} />
+    {!selecting && <span ref={label} className="glass-chrome glass-badge image-glass-label">
+      {asset.width && asset.height ? `${asset.width} × ${asset.height}` : '商品参考图'}
+    </span>}
     {selecting && region && <span className="image-selection" data-protect={protect} aria-hidden="true" style={{
       left: `${region.x * 100}%`, top: `${region.y * 100}%`, width: `${region.width * 100}%`, height: `${region.height * 100}%`,
     }} />}
   </div>;
 }
 
-export default function ImageWorkspace({ assets, reference, sampleUrl, outputFormat, onUpload, onUse, onAssetsChanged }) {
+export default function ImageWorkspace({ initialMode = 'library', assets, reference, sampleUrl, outputFormat, onUpload, onUse, onAssetsChanged }) {
   const sample = { id: sampleId, url: sampleUrl, label: '示例图 · 北屿随行杯' };
-  const [mode, setMode] = useState('library');
+  const [mode, setMode] = useState(initialMode);
+  const enlarge = useRef(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [split, setSplit] = useState(true);
   const [source, setSource] = useState(reference || sample);
   const [jobs, setJobs] = useState([]);
   const [jobId, setJobId] = useState('');
   const [candidateId, setCandidateId] = useState('');
   const [prompt, setPrompt] = useState('');
-  const [format, setFormat] = useState(outputFormat);
+  const [format, setFormat] = useState(initialMode === 'edit' ? 'source' : outputFormat);
   const [count, setCount] = useState(2);
   const [scope, setScope] = useState('whole');
   const selecting = ['region', 'protect'].includes(scope);
@@ -66,7 +85,6 @@ export default function ImageWorkspace({ assets, reference, sampleUrl, outputFor
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
   const [historyError, setHistoryError] = useState('');
-  const fileInput = useRef(null);
   const currentJob = jobs.find((job) => job.id === jobId) || jobs[0];
   const candidates = currentJob?.candidates || [];
   const currentCandidate = candidates.find((item) => item.id === candidateId) || candidates[0];
@@ -114,12 +132,16 @@ export default function ImageWorkspace({ assets, reference, sampleUrl, outputFor
     changeMode('edit');
   }
 
-  async function upload(file) {
-    if (!file) return;
+  async function upload(files) {
+    if (busy) return;
+    if (files.length !== 1) {
+      setError('请选择一张商品参考图。');
+      return;
+    }
     setBusy('upload');
     setError('');
     try {
-      const asset = await onUpload(file);
+      const asset = await onUpload(files[0]);
       selectSource(asset);
     } catch (failure) { setError(failure.message); }
     finally { setBusy(''); }
@@ -162,31 +184,29 @@ export default function ImageWorkspace({ assets, reference, sampleUrl, outputFor
     onUse(asset.id === sampleId ? null : asset);
   }
 
-  return <main className="journey-page image-workspace">
-    <header className="image-workspace-heading"><h1>准备广告素材</h1><p>选定一张参考图，再填写商品和广告目标。</p></header>
+  return <main className="journey-page image-workspace" data-mode={mode}>
+    <header className="journey-heading studio-page-heading">
+      <div><h1 tabIndex={-1}>准备广告素材</h1><p>选取商品图，或用文字生成新的画面。</p></div>
+      {mode === 'library' && <button type="button" className="button button-secondary" aria-expanded={historyOpen}
+        onClick={() => { setHistoryOpen(!historyOpen); if (!historyOpen) requestAnimationFrame(() => document.querySelector('.image-results')?.scrollIntoView({block:'start'})); }}>
+        <Images size={16}/>候选与修改记录</button>}
+    </header>
     <div className="image-workspace-grid">
       <section className="journey-card image-controls" aria-label="图片制作方式">
-        <div className="segmented-control image-modes" role="group" aria-label="图片制作方式">
-          {[['library', '上传 / 素材库'], ['generate', '文生图'], ['edit', '图生图']].map(([value, label]) =>
-            <button key={value} type="button" aria-pressed={mode === value} onClick={() => changeMode(value)}>{label}</button>)}
-        </div>
+        <h2>{mode==='library' ? '选择商品图' : mode==='edit' ? '修改参考图' : '生成参考图'}</h2>
+        <HaloSegmented label="图片制作方式" items={imageModes} value={mode} onValueChange={changeMode} />
         {mode !== 'generate' && <>
-          <label className="field-label">{mode === 'edit' ? '修改哪张图' : '选择参考图'}
-            <select value={source.id} onChange={(event) => selectSource(assets.find((item) => item.id === event.target.value) || sample)}>
-              <option value={sample.id}>{sample.label}</option>
-              {assets.map((asset) => <option value={asset.id} key={asset.id}>{asset.label}</option>)}
-            </select>
-          </label>
-          <button type="button" className="button button-secondary" disabled={Boolean(busy)} onClick={() => fileInput.current?.click()}><Upload size={16} />{busy === 'upload' ? '正在保存…' : '上传图片'}</button>
-          <input ref={fileInput} type="file" hidden accept="image/png,image/jpeg,image/webp" onChange={(event) => { void upload(event.target.files?.[0]); event.target.value = ''; }} />
+          <AssetPicker assets={assets} value={source} compact={mode === 'edit'} disabled={Boolean(busy)} onChange={item => selectSource(item || sample)} />
+          <HaloDropzone accept="image/png,image/jpeg,image/webp" formatHint="PNG、JPG、WebP · 单张 ≤ 18 MB"
+            busy={busy === 'upload'} disabled={busy === 'generate'} onFiles={upload} />
         </>}
-        {mode === 'library' ? <div className="journey-actions">
-          <button className="button button-primary" type="button" disabled={Boolean(busy)} onClick={() => useAsset(source)}>使用这张图<ArrowRight size={16} /></button>
-          <button className="button button-secondary" type="button" disabled={Boolean(busy)} onClick={() => edit(source)}><ImagePlus size={16} />修改这张图</button>
+        {mode === 'library' ? <div className="journey-actions image-source-actions">
+          <GlassButton disabled={Boolean(busy)} onClick={() => useAsset(source)}>使用这张图<ArrowRight size={16} /></GlassButton>
+          <GlassButton tone="secondary" disabled={Boolean(busy)} onClick={() => edit(source)}><ImagePlus size={16} />修改这张图</GlassButton>
         </div> : <form className="image-controls" onSubmit={submit}>
           <label className="field-label">{mode === 'edit' ? '想修改什么？' : '想生成什么图片？'}
             <textarea rows={4} required maxLength={1500} value={prompt} onChange={(event) => setPrompt(event.target.value)}
-              placeholder={mode === 'edit' ? '例如：换成晨光下的窗边桌面，保留杯盖、杯身颜色和位置。' : '例如：深蓝色随行杯摆在浅色木桌上，侧面晨光，画面右侧留出空间。'} />
+              placeholder={mode === 'edit' ? '例如：换成晨光下的窗边桌面，保留商品的颜色和位置。' : '例如：深蓝色随行杯摆在浅色木桌上，侧面晨光，画面右侧留出空间。'} />
           </label>
           {mode === 'edit' && <div>
             <label className="field-label">修改范围
@@ -228,19 +248,29 @@ export default function ImageWorkspace({ assets, reference, sampleUrl, outputFor
             </label>
             <label className="field-label">候选张数<select value={count} onChange={(event) => setCount(Number(event.target.value))}><option value="2">2 张</option><option value="1">1 张</option></select></label>
           </div>
-          <button className="button button-primary" type="submit" disabled={Boolean(busy || active || !prompt.trim() || (selecting && !region))}>
+          <GlassButton type="submit" disabled={Boolean(busy || active || !prompt.trim() || (selecting && !region))}>
             <Sparkles size={16} />{busy === 'generate' || active ? '正在制作图片…' : mode === 'edit' ? '生成修改候选' : '生成参考图'}
-          </button>
+          </GlassButton>
         </form>}
         {active && <p className="image-workspace-note" role="status">{currentJob.message}</p>}
         {error && <p className="warning-copy" role="alert">{error}</p>}
       </section>
       <div className="image-output">
         {mode !== 'generate' && <section className="journey-card image-preview" aria-label="原图预览">
-          <h2>{mode === 'edit' ? '待修改原图' : '参考图预览'}</h2>
-          <ReferenceImage key={source.id} asset={source} selecting={selecting} protect={scope === 'protect'} region={region} onRegion={setRegion} />
+          <header className="image-preview-heading">
+            <h2>{mode === 'edit' ? '待修改原图' : '参考图预览'}</h2>
+            <span title={source.label}>{source.brief?.name || source.label}</span>
+            <button type="button" className="icon-button" aria-label="放大参考图" onClick={() => enlarge.current.showModal()}><Maximize2 size={17}/></button>
+            <dialog className="zoom-dialog asset-zoom" ref={enlarge} aria-label="参考图大图">
+              <div className="zoom-heading"><strong>{source.brief?.name || source.label}</strong><button type="button" className="icon-button" aria-label="关闭大图" onClick={() => enlarge.current.close()}><X size={18}/></button></div>
+              <img src={source.url} alt={source.label} />
+            </dialog>
+          </header>
+          <div className="image-preview-stage">
+            <ReferenceImage key={source.id} asset={source} selecting={selecting} protect={scope === 'protect'} region={region} onRegion={setRegion} />
+          </div>
         </section>}
-        <section className="journey-card image-results" aria-label="候选图片和修改记录">
+        {(mode !== 'library' || historyOpen) && <section className="journey-card image-results" aria-label="候选图片和修改记录">
           <div className="image-results-heading">
             <h2>候选与修改记录</h2>
             {jobs.length > 0 && <label className="field-label">制作记录
@@ -260,18 +290,21 @@ export default function ImageWorkspace({ assets, reference, sampleUrl, outputFor
                 <img src={item.url} alt="" />候选 {index + 1}
               </button>)}
             </div>
-            <div className={original ? 'image-comparison' : 'image-comparison single'}>
-              {original && <figure><figcaption>修改前</figcaption><img src={original.url} alt="修改前原图" /></figure>}
-              <figure><figcaption>{original ? '修改候选' : '生成候选'} · {currentCandidate.width} × {currentCandidate.height}</figcaption><img src={currentCandidate.url} alt="当前候选图" /></figure>
-            </div>
+            {original && <button className="text-button" type="button" onClick={() => setSplit(!split)}>{split ? '并排对比' : '滑动对比'}</button>}
+            {original && split ? <ComparisonWipe original={original} candidate={currentCandidate}/> : <div className={original ? 'image-comparison' : 'image-comparison single'}>
+              {original && <GlassMediaFigure label="修改前"><img src={original.url} alt="修改前原图" /></GlassMediaFigure>}
+              <GlassMediaFigure label={`${original ? '修改候选' : '生成候选'} · ${currentCandidate.width} × ${currentCandidate.height}`}>
+                <img src={currentCandidate.url} alt="当前候选图" />
+              </GlassMediaFigure>
+            </div>}
             <div className="journey-actions">
-              <button type="button" className="button button-primary" onClick={() => useAsset(currentCandidate)}>用这张图做广告<ArrowRight size={16} /></button>
-              <button type="button" className="button button-secondary" onClick={() => { edit(currentCandidate); window.scrollTo({ top: 0 }); }}>继续修改这张图</button>
+              <GlassButton onClick={() => useAsset(currentCandidate)}>用这张图做广告<ArrowRight size={16} /></GlassButton>
+              <GlassButton tone="secondary" onClick={() => { edit(currentCandidate); window.scrollTo({ top: 0 }); }}>继续修改这张图</GlassButton>
               {original && <button type="button" className="text-button" onClick={() => useAsset(original)}>使用修改前的原图</button>}
             </div>
           </>}
           {currentJob && !active && <button type="button" className="text-button" onClick={() => { loadRecipe(currentJob); window.scrollTo({ top: 0 }); }}>载入本次指令</button>}
-        </section>
+        </section>}
       </div>
     </div>
   </main>;

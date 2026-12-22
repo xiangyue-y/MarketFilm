@@ -1,3 +1,6 @@
+import { technicalEligible } from '../protocol/take-ranking.mjs';
+import {checkJoins} from '../protocol/take-ranking.mjs';
+import {resolveSelection} from './take-combinations.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -5,8 +8,10 @@ import {
   applyCaptionEdits, endCardPlacements, finishOutputKey, finishVersionKey, minimumCaptionSeconds,
   resolveSoundtrack, sceneSoundCutPoints, soundtrackOptions, transitionOptions,
 } from '../protocol/ad-finish.mjs';
+import { continuityChecks } from '../protocol/shot-revision.mjs';
 import { outputFormats, primaryFormat, primaryOutput } from '../protocol/presentation.mjs';
 import { normalizeSpeech, validSpeech } from './narration.mjs';
+import { narrationEngine } from './tts.mjs';
 import { safeText } from './text.mjs';
 
 function checkedCaptionEdits(edits, cues, shots) {
@@ -29,7 +34,7 @@ function checkedCaptionEdits(edits, cues, shots) {
   return normalized.sort((left, right) => left.start - right.start);
 }
 
-export function mountFinishRoutes(app, { jobs, mediaRoot, runningExports, composeAd, updateJob, publicJob }) {
+export function mountFinishRoutes(app, { startFilmCheck, jobs, mediaRoot, runningExports, composeAd, updateJob, publicJob }) {
   app.post('/api/jobs/:id/finish', async (request, response) => {
     const job = jobs.get(request.params.id);
     if (!job) return response.status(404).json({ error: '未找到成片。' });
@@ -73,25 +78,11 @@ export function mountFinishRoutes(app, { jobs, mediaRoot, runningExports, compos
     runningExports.add(job.id);
     try {
       const previous = job.finishedOutputs?.[key];
-      if (previous && await fs.access(path.join(mediaRoot, path.basename(previous.videoUrl))).then(() => true, () => false)) {
+      if (previous && (!captionMotion || previous.subtitleFileUrl)
+          && await fs.access(path.join(mediaRoot, path.basename(previous.videoUrl))).then(() => true, () => false)) {
         return response.json({ job: publicJob(job), output: previous });
       }
-      const filename = `${job.id}-finished-${key}.mp4`;
-      const settings = {
-        soundtrack, cues, placement, transition, audioCuts, captionMotion,
-        captions: applyCaptionEdits(cues, captionEdits), captionEdited: captionEdits.length > 0,
-      };
-      const tracks = await composeAd(job, shots, job.referencePath, path.join(mediaRoot, filename), format, source, undefined, settings);
-      const edition = [soundtrackOptions[soundtrack], endCardPlacements[placement],
-        transition === 'dissolve' && transitionOptions[transition], soundBridge && '声音跨切', captionMotion && '动态字幕', captionEdits.length && '字幕修整'].filter(Boolean).join('-');
-      const output = {
-        format: formatName, width: format.width, height: format.height, framing: tracks.framing,
-        renderMs: tracks.renderMs, soundtrack, placement, transition, audioCuts, captionMotion, settingsKey: baseKey, configurationKey,
-        voiceVersionId: voiceVersion?.id || null, ...(captionEdits.length && { captionEdits }),
-        captionsUrl: tracks.captionsUrl, ...(tracks.subtitleFileUrl && { subtitleFileUrl: tracks.subtitleFileUrl }),
-        videoUrl: `/media/${filename}`,
-        fileName: `${safeText(job.product.name, 18)}-包装版-${edition}-${format.key}.mp4`,
-      };
+      const output = await renderPackage({ job, shots, format, formatName, source, voiceVersion, soundtrack, placement, transition, audioCuts, captionMotion, captionEdits, cues, baseKey, configurationKey, key, mediaRoot, composeAd });
       await updateJob(job, { finishedOutputs: { ...job.finishedOutputs, [key]: output } });
       return response.json({ job: publicJob(job), output });
     } catch (error) {
@@ -105,7 +96,15 @@ export function mountFinishRoutes(app, { jobs, mediaRoot, runningExports, compos
   app.post('/api/jobs/:id/select-take', async (request, response) => {
     const source = jobs.get(request.params.id);
     if (!source) return response.status(404).json({ error: '未找到成片。' });
-    const { shotId, attemptNumber, voiceVersionId = null } = request.body || {};
+    const { voiceVersionId = null, numbers } = request.body || {};
+    let selectedShots;
+    const group=numbers!==undefined;
+    if(group){
+      if(source.directorCut||source.userRevision)return response.status(409).json({error:'请从原始成片换用组合。'});
+      try{selectedShots=resolveSelection(source,numbers)}
+      catch(e){return response.status(400).json({error:e.message})}
+    }
+    const {shotId,attemptNumber}=group ? selectedShots.find((s,i)=>s.attemptNumber!==source.selectedShots[i].attemptNumber) : request.body||{};
     const formatName = primaryFormat(source);
     const voiceVersion = source.narrationVersions?.find((entry) => entry.id === voiceVersionId);
     const donor = voiceVersion ? voiceVersion.outputs[formatName] : primaryOutput(source);
@@ -114,17 +113,17 @@ export function mountFinishRoutes(app, { jobs, mediaRoot, runningExports, compos
     if (source.status !== 'completed' || !donor || !source.referencePath || runningExports.has(source.id)) {
       return response.status(409).json({ error: '当前成片暂时无法重新合成。' });
     }
-    if ((voiceVersionId !== null && !voiceVersion) || !previousTake || !candidate?.videoUrl || candidate.error
+    if ((voiceVersionId !== null && !voiceVersion) || !previousTake || !candidate?.videoUrl || candidate.error || !technicalEligible(candidate)
       || previousTake.attemptNumber === candidate.number) {
       return response.status(400).json({ error: '请选择这个镜头下另一条可用的原片和现有配音版本。' });
     }
 
     const existing = [...jobs.values()].find((job) => {
       const selection = job.shotSelection;
-      return selection?.sourceJobId === source.id && selection.shotId === shotId
+      return selection?.sourceJobId === source.id && JSON.stringify(selection.numbers)===JSON.stringify(numbers) && selection.shotId === shotId
         && selection.attemptNumber === attemptNumber && selection.voiceVersionId === voiceVersionId;
     });
-    const selectedShots = source.selectedShots.map((entry) => entry.shotId === shotId
+    selectedShots ??= source.selectedShots.map((entry) => entry.shotId === shotId
       ? { shotId, attemptNumber, videoUrl: candidate.videoUrl, decision: '采用用户选择的已有镜头。' } : entry);
     const attempts = selectedShots.map((entry) => source.attempts.find((attempt) => attempt.number === entry.attemptNumber));
     if (attempts.some((attempt) => !attempt?.videoUrl)) return response.status(409).json({ error: '有镜头原片缺失。' });
@@ -149,28 +148,35 @@ export function mountFinishRoutes(app, { jobs, mediaRoot, runningExports, compos
       if (voiceVersion) {
         for (const shot of storyboard.shots) shot.voiceover = voiceVersion.cues.find((cue) => cue.shotId === shot.id)?.text || '';
       }
+      const seams = continuityChecks(selectedShots, source.attempts);
       const job = {
         id, status: 'completed', stage: 'ready', progress: 100, createdAt: existing?.createdAt || now, completedAt: now,
-        product: source.product, storyboard, referencePath: source.referencePath, assetId: source.assetId,
+        product: source.product, storyboard, directorPlan: source.directorPlan, planProvenance: source.planProvenance, referencePath: source.referencePath, assetId: source.assetId,
         mode: source.mode, model: source.model, plannerModel: source.plannerModel, profile: source.profile, seed: source.seed,
         duration: source.duration ?? source.storyboard.shots.at(-1).end_seconds, outputFormat: formatName,
         titlePolicy: source.titlePolicy, motionPolicy: source.motionPolicy, renderPolicy: source.renderPolicy,
         referencePolicy: source.referencePolicy, revisionPolicy: source.revisionPolicy,
         conditioning: source.conditioning, detailConditioning: source.detailConditioning,
         narration: voiceVersion || source.narration, narrationEnabled: Boolean(voiceVersion || source.narrationEnabled),
-        narrationVoice: voiceVersion?.voice || source.narrationVoice, narrationEngine: source.narrationEngine,
+        narrationVoice: voiceVersion?.voice || source.narrationVoice,
+        narrationEngine: voiceVersion ? narrationEngine(voiceVersion.voice).id : source.narrationEngine,
+        voiceBed: voiceVersion?.bed ?? source.voiceBed, voiceOffsets: voiceVersion ? voiceVersion.offsets : source.voiceOffsets,
         ambienceUrl: source.ambienceUrl, attempts: source.attempts, selectedShots, selectedAttempt: attemptNumber,
         ...output, outputs: { [formatName]: output }, elapsedMs: tracks.renderMs,
-        needsReview: source.mode !== 'baseline' && attempts.some((attempt) => attempt.review?.approved !== true),
+        needsReview: source.mode !== 'baseline' && (checkJoins(source.takeComparison,attempts) || seams.length > 0 || attempts.some((attempt) => attempt.review?.approved !== true)),
+        continuityChecks: seams,
         logs: [{ stage: 'ffmpeg', message: '已使用选定原片重新合成', time: now, elapsedMs: tracks.renderMs }],
         message: '已合成换用镜头版',
+        candidateCount:source.candidateCount, takeComparison:source.takeComparison,
         shotSelection: {
+          ...(group && {numbers}),
           sourceJobId: source.id, shotId, shotLabel, attemptNumber,
           shotAttempt: candidate.shotAttempt || candidate.number, voiceVersionId, sourceOutput: donor,
         },
       };
       await updateJob(job, {});
       jobs.set(id, job);
+      startFilmCheck?.(job);
       return response.status(201).json({ job: publicJob(job), reused: false });
     } catch (error) {
       console.error('换用镜头合成失败', error.message);
@@ -179,4 +185,24 @@ export function mountFinishRoutes(app, { jobs, mediaRoot, runningExports, compos
       runningExports.delete(source.id);
     }
   });
+}
+
+export async function renderPackage({ job, shots, format, formatName, source, voiceVersion, soundtrack, placement, transition, audioCuts, captionMotion, captionEdits, cues, baseKey, configurationKey, key, mediaRoot, composeAd }) {
+  const filename = `${job.id}-finished-${key}.mp4`;
+  const settings = {
+    soundtrack, cues, placement, transition, audioCuts, captionMotion,
+    captions: applyCaptionEdits(cues, captionEdits), captionEdited: captionEdits.length > 0,
+  };
+  const tracks = await composeAd(job, shots, job.referencePath, path.join(mediaRoot, filename), format, source, undefined, settings);
+  const edition = [soundtrackOptions[soundtrack], endCardPlacements[placement],
+    transition === 'dissolve' && transitionOptions[transition], audioCuts.length > 0 && '声音跨切', captionMotion && '动态字幕', captionEdits.length && '字幕修整'].filter(Boolean).join('-');
+  const output = {
+    format: formatName, width: format.width, height: format.height, framing: tracks.framing,
+    renderMs: tracks.renderMs, soundtrack, placement, transition, audioCuts, captionMotion, settingsKey: baseKey, configurationKey,
+    voiceVersionId: voiceVersion?.id || null, ...(captionEdits.length && { captionEdits }),
+    captionsUrl: tracks.captionsUrl, ...(tracks.subtitleFileUrl && { subtitleFileUrl: tracks.subtitleFileUrl }),
+    videoUrl: `/media/${filename}`,
+    fileName: `${safeText(job.product.name, 18)}-包装版-${edition}-${format.key}.mp4`,
+  };
+  return output;
 }

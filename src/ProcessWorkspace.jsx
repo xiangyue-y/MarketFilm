@@ -1,11 +1,23 @@
+import {StudioPanel} from './StudioPanel.jsx';
 import { SynchronizedComparison } from './VideoWorkspace.jsx';
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUpRight, Check, ChevronRight, Film, FileVideo2, LoaderCircle, RefreshCw, ScanEye } from 'lucide-react';
-import { clockLabel, frameStyle, imageAsset, progressPercent, StatusDot } from './ui.jsx';
+import { ArrowUpRight, Film, FileVideo2, LoaderCircle, ScanEye } from 'lucide-react';
+import { clockLabel, frameStyle, imageAsset, progressPercent } from './ui.jsx';
 import CollaborationFlow from './CollaborationFlow.jsx';
+import { HaloProgress, HaloSegmented } from './cult-ui.jsx';
+import { GlassRail } from './GlassRail.jsx';
+import { technicalEligible } from '../protocol/take-ranking.mjs';
+import GlassButton from './GlassButton.jsx';
 import { QualityDetails, QualityOverview } from './QualityReview.jsx';
 import { hasClosingOverlay } from '../protocol/storyboard.mjs';
-import { actionCutTimeScale, outputFormats, primaryFormat, primaryOutput, usesRetimedShots } from '../protocol/presentation.mjs';
+import { outputFormats, primaryFormat, primaryOutput, usesRetimedShots } from '../protocol/presentation.mjs';
+import { composedShotTime, originalShotTime, seekWithinVideo } from './shot-playback.mjs';
+
+const inspectionTabs = [
+  { value: 'review', label: '画面质检' },
+  { value: 'versions', label: '镜头版本' },
+  { value: 'workflow', label: '生成记录' },
+];
 
 const workflowSteps = [
   { key: 'prepare', label: '素材与工作流', model: 'STUDIO', description: '校验商品素材，提交视频生成工作流' },
@@ -54,6 +66,7 @@ function getWorkflowStepState(job, key) {
   }
   if (key === 'revision') {
     if (job.mode === 'baseline') return 'skipped';
+    if (job.candidateCount>1) return job.takeComparison ? (job.takeComparison.semantic?'done':'warning'):'idle';
     if (status === 'revising') return 'current';
     if (attempts.some((attempt) => attempt.shotAttempt > 1) || job.logs?.some((entry) => entry.message.includes('返工指令已更新'))) return 'done';
     if (reviews.at(-1)?.approved) return 'skipped';
@@ -93,20 +106,10 @@ function buildOutputSegments(job) {
   return segments.filter((segment) => segment.duration > 0);
 }
 
-function shotTiming(job, attempt) {
-  const board = job?.storyboard;
-  const shot = board?.shots.find((item) => item.id === attempt?.shotId);
-  if (!shot) return { start: 0, scale: 1 };
-  if (!usesRetimedShots(job) || !job.profile?.frames) return { start: shot.start_seconds, scale: 1 };
-  const end = hasClosingOverlay(board) && shot.id === 'detail' ? board.shots.at(-1).end_seconds : shot.end_seconds;
-  const scale = actionCutTimeScale(end - shot.start_seconds, job.profile);
-  return { start: shot.start_seconds, scale };
-}
-
 function ContinuityPreview({ attempt }) {
   const { continuity } = attempt;
   const opening = attempt.review?.frames?.[0];
-  const title = continuity.purpose === 'appearance' ? '换机位 · 外观参考'
+  const title = continuity.purpose === 'start' ? '沿用上一镜画面起拍' : continuity.purpose === 'appearance' ? '换机位 · 外观参考'
     : continuity.usedForGeneration === false ? '质检对照画面' : '上一镜生成参考';
   return <details className="conditioning-preview">
     <summary>{title}</summary>
@@ -142,12 +145,11 @@ function StartGuidePreview({ attempt }) {
 
 function AttemptGallery({ job, selected, onSelect, onAdopt, voiceVersionId }) {
   const attempts = job.attempts || [];
-  const [shot, setShot] = useState(selected?.shotId || attempts[0]?.shotId);
   const [compare, setCompare] = useState(false);
   const [adopting, setAdopting] = useState(false);
   const [error, setError] = useState('');
   const groups = [...new Map(attempts.map((attempt) => [attempt.shotId, attempt.shotLabel || `镜头 ${attempt.shotOrder || 1}`])).entries()];
-  const currentShot = groups.some(([id]) => id === shot) ? shot : groups[0]?.[0];
+  const currentShot = selected?.shotId || groups[0]?.[0];
   const takes = attempts.filter((attempt) => attempt.shotId === currentShot);
   const adopted = job.selectedShots?.find((item) => item.shotId === currentShot);
   const viewed = takes.find((take) => take.number === selected?.number);
@@ -174,7 +176,13 @@ function AttemptGallery({ job, selected, onSelect, onAdopt, voiceVersionId }) {
   return <section className="attempt-gallery" aria-label="镜头版本">
     {groups.length > 1 && <div className="attempt-gallery-shots" role="group" aria-label="选择镜头">
       {groups.map(([id, label]) => <button type="button" className="button button-secondary" key={id} aria-pressed={id === currentShot} disabled={adopting}
-        onClick={() => { setShot(id); setCompare(false); }}>{label}</button>)}
+        onClick={() => {
+          const adopted = job.selectedShots?.find((item) => item.shotId === id);
+          const variants = attempts.filter((take) => take.shotId === id);
+          onSelect(variants.find((take) => take.number === adopted?.attemptNumber)
+            || variants.findLast((take) => take.videoUrl) || variants.at(-1));
+          setCompare(false);
+        }}>{label}</button>)}
     </div>}
     <div className="attempt-gallery-takes" role="group" aria-label="选择镜头版本">
       {takes.map((take) => {
@@ -182,39 +190,40 @@ function AttemptGallery({ job, selected, onSelect, onAdopt, voiceVersionId }) {
         return <button type="button" className="attempt-gallery-take" key={take.number} disabled={!take.videoUrl || adopting}
           aria-pressed={take.number === viewed?.number} onClick={() => { onSelect(take); setCompare(false); }}>
           {thumb ? <img src={thumb} alt="" loading="lazy" /> : <span className="attempt-gallery-placeholder"><Film size={20} /></span>}
-          <strong>{`第 ${take.shotAttempt || take.number} 轮`}</strong>
+          <strong>{take.variant?'候选 #'+take.number:`第 ${take.shotAttempt || take.number} 轮`}</strong>
           <small>{take.number === adopted?.attemptNumber ? '成片使用' : take.error ? '生成失败'
-            : take.videoUrl ? (take.review?.approved === false ? '需复核' : '候选') : '生成中'}</small>
+            : take.videoUrl ? (!technicalEligible(take) ? '文件待处理' : take.review?.approved === false ? '需复核' : '候选') : '生成中'}</small>
         </button>;
       })}
     </div>
     {comparable && <div className="journey-actions">
       <button type="button" className="text-button" aria-expanded={compare}
         onClick={() => setCompare((value) => !value)}>{compare ? '收起局部对照' : '对照成片用镜头'}</button>
-      {job.status === 'completed' && primaryOutput(job) && onAdopt && <button type="button" className="button button-secondary"
-        onClick={adopt} disabled={adopting}>{adopting ? '正在重新合成…' : '采用此轮并合成新版'}</button>}
+      {job.status === 'completed' && primaryOutput(job) && technicalEligible(viewed) && onAdopt && <GlassButton onClick={adopt} disabled={adopting}>{adopting ? '正在重新合成…' : '采用此轮并合成新版'}</GlassButton>}
     </div>}
     {error && <p className="warning-copy" role="alert">{error}</p>}
     {comparable && compare && <SynchronizedComparison key={viewed.videoUrl}
       before={{ videoUrl: adopted.videoUrl, ...job.profile }} after={{ videoUrl: viewed.videoUrl, ...job.profile }}
-      beforeLabel="成片用镜头" afterLabel={`第 ${viewed.shotAttempt || viewed.number} 轮`} />}
+      beforeLabel="成片用镜头" afterLabel={viewed.variant?'候选 #'+viewed.number:`第 ${viewed.shotAttempt || viewed.number} 轮`} />}
   </section>;
 }
 
-export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeAdopted, voiceVersionId }) {
+export default function ProcessWorkspace({ job, initialShotId, cue, onRevise, onTakeAdopted, voiceVersionId }) {
   const player = useRef(null);
   const preview = useRef(null);
-  const pendingSeek = useRef(null);
   const shotAttempts = job?.attempts?.filter((attempt) => attempt.shotId === initialShotId) || [];
   const adoptedNumber = job?.selectedShots?.find((item) => item.shotId === initialShotId)?.attemptNumber;
   const initialAttempt = shotAttempts.find((attempt) => attempt.number === adoptedNumber) || shotAttempts.at(-1);
-  const initialFrame = firstIssueFrame(initialAttempt);
+  const initialRawTime = initialAttempt?.videoUrl ? originalShotTime(job, initialShotId, cue) : null;
+  const pendingSeek = useRef(initialRawTime);
+  const initialFrame = initialRawTime == null ? firstIssueFrame(initialAttempt) : null;
   const [observations, setObservations] = useState({});
-  const [stageOverride, setSelectedStage] = useState(initialShotId ? 'review' : null);
+  const [tab, setTab] = useState(initialShotId ? 'review' : 'workflow');
+  const [stageOverride, setSelectedStage] = useState(null);
   const [mediaMode, setMediaMode] = useState(initialFrame ? 'evidence' : initialShotId ? 'raw' : 'final');
   const [attemptNumber, setAttemptNumber] = useState(initialAttempt?.number ?? null);
   const [evidenceFrame, setEvidenceFrame] = useState(initialFrame ?? null);
-  const [currentTime, setCurrentTime] = useState(initialFrame?.time ?? 0);
+  const [currentTime, setCurrentTime] = useState(initialRawTime ?? initialFrame?.time ?? 0);
   const output = primaryOutput(job);
   const activeFinalUrl = output?.videoUrl;
   const hasFinal = Boolean(activeFinalUrl);
@@ -226,6 +235,7 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
   const selectedAttempt = showingFinal ? finalAttempt : job?.attempts?.find((attempt) => attempt.number === attemptNumber) || initialAttempt || finalAttempt;
   const showingEvidence = mediaMode === 'evidence' && Boolean(evidenceFrame);
   const mediaUrl = showingFinal ? activeFinalUrl : showingEvidence ? null : selectedAttempt?.videoUrl;
+  const selectedMedia = showingFinal ? 'final' : showingEvidence ? 'evidence' : mediaUrl ? 'raw' : null;
   const review = selectedAttempt?.review;
   const frames = review?.frames || [];
   const returnFrame = frames.find((frame) => frame.url === evidenceFrame?.url);
@@ -258,7 +268,7 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
 
   function applyPendingSeek() {
     if (pendingSeek.current == null || !player.current || player.current.readyState < 1) return;
-    player.current.currentTime = Math.min(pendingSeek.current, player.current.duration || pendingSeek.current);
+    seekWithinVideo(player.current, pendingSeek.current);
     pendingSeek.current = null;
   }
 
@@ -271,22 +281,26 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
     window.requestAnimationFrame(applyPendingSeek);
   }
 
-  function selectReviewFrame(frame, attempt = selectedAttempt) {
+  function selectReviewFrame(frame, attempt = selectedAttempt, scroll = true) {
     player.current?.pause();
     pendingSeek.current = null;
-    setSelectedStage('review');
+    setTab('review');
     setEvidenceFrame(frame);
     setAttemptNumber(attempt?.number);
     setMediaMode('evidence');
     setCurrentTime(frame.time);
-    window.requestAnimationFrame(() => preview.current?.scrollIntoView({ block: 'nearest' }));
+    if (scroll) window.requestAnimationFrame(() => preview.current?.scrollIntoView({ block: 'nearest' }));
   }
 
   function changeMediaMode(nextMode, attempt = selectedAttempt, baseTime = currentTime) {
-    const { start, scale } = shotTiming(job, attempt);
     let target = baseTime;
-    if (nextMode === 'final' && !showingFinal) target = start + baseTime * scale;
-    if (nextMode === 'raw' && showingFinal) target = Math.max(0, (baseTime - start) / scale);
+    if (nextMode === 'final' && !showingFinal) {
+      const start = job.storyboard?.shots.find((shot) => shot.id === attempt?.shotId)?.start_seconds;
+      target = composedShotTime(job, attempt?.shotId, { scope: 'raw', time: baseTime }) ?? start ?? 0;
+    }
+    if (nextMode === 'raw' && showingFinal) {
+      target = originalShotTime(job, attempt?.shotId, { scope: 'final', time: baseTime }) ?? 0;
+    }
     showMedia(nextMode, attempt, target);
   }
 
@@ -304,15 +318,15 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
 
   function inspectOriginal(seconds, attempt) {
     player.current?.pause();
-    setSelectedStage('review');
+    setTab('review');
     showMedia('raw', attempt, seconds);
     window.requestAnimationFrame(() => preview.current?.scrollIntoView({ block: 'nearest' }));
   }
 
   function openAttempt(attempt) {
+    if (!attempt) return;
     player.current?.pause();
-    setSelectedStage('wan');
-    changeMediaMode('raw', attempt, 0);
+    showMedia('raw', attempt, 0);
   }
 
   function previewEvidenceClip() {
@@ -322,10 +336,10 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
 
   function openReview(attempt) {
     const frame = firstIssueFrame(attempt);
-    if (frame) selectReviewFrame(frame, attempt);
+    if (frame) selectReviewFrame(frame, attempt, false);
     else {
-      setSelectedStage('review');
-      changeMediaMode('raw', attempt, 0);
+      setTab('review');
+      showMedia('raw', attempt, 0);
     }
   }
 
@@ -334,17 +348,21 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
     return ms ? `${(ms / 1000).toFixed(1)} 秒` : '';
   };
 
-  return <main className="process-workspace">
+  return <main className="process-workspace" data-inspection={tab}>
+    <header className="journey-heading studio-page-heading inspection-heading">
+      <div><h1 tabIndex={-1}>{inspectionTabs.find(({ value }) => value === tab).label}</h1>
+        <p>{job?.product?.name} · {primaryFormat(job)}{duration > 0 && ` · ${duration} 秒`}</p></div>
+      <HaloSegmented label="检查工作台" items={inspectionTabs} value={tab} onValueChange={setTab} />
+    </header>
     <section className="process-player-panel">
-      <div className="process-panel-heading"><div><span className="panel-kicker">生成产物</span><h2>{job ? job.product?.name || '广告视频' : '视频与质检帧'}</h2></div>
-      </div>
+
       <div className="process-media-toolbar">
-        <div className="media-selector" role="group" aria-label="选择视频版本">
-          <button type="button" aria-pressed={showingFinal} disabled={!hasFinal} onClick={() => changeMediaMode('final')}>合成成片</button>
-          <button type="button" aria-pressed={!showingFinal && Boolean(mediaUrl)} disabled={!selectedAttempt?.videoUrl} onClick={() => changeMediaMode('raw')}>镜头原片</button>
-          {returnFrame && <button type="button" aria-pressed={showingEvidence} onClick={() => selectReviewFrame(returnFrame)}>质检抽帧</button>}
-        </div>
-        <span className={`process-media-state ${job?.status === 'completed' ? 'ready' : job ? 'running' : ''}`}><StatusDot state={job?.status === 'failed' ? 'error' : job?.status === 'completed' ? 'ready' : job ? 'starting' : 'pending'} />{!job ? '等待任务' : job.status === 'completed' ? (job.compositionWarning ? '合成失败 · 展示原片' : '成片已完成') : job.status === 'failed' ? '任务失败' : job.message}</span>
+        <GlassRail className="media-selector" selected={selectedMedia} role="group" aria-label="选择视频版本">
+          <button type="button" data-glass-option="final" aria-pressed={showingFinal} disabled={!hasFinal} onClick={() => changeMediaMode('final')}>合成成片</button>
+          <button type="button" data-glass-option="raw" aria-pressed={selectedMedia === 'raw'} disabled={!selectedAttempt?.videoUrl} onClick={() => changeMediaMode('raw')}>镜头原片</button>
+          {returnFrame && <button type="button" data-glass-option="evidence" aria-pressed={showingEvidence} onClick={() => selectReviewFrame(returnFrame)}>质检抽帧</button>}
+        </GlassRail>
+        <span className="review-take-label">{showingFinal ? '完整成片' : selectedAttempt ? `${selectedAttempt.shotLabel || '镜头'} · 第 ${selectedAttempt.shotAttempt || selectedAttempt.number} 轮` : null}</span>
       </div>
       <div className="process-video-frame" ref={preview} style={frameStyle(primaryFormat(job), showingFinal ? output : job?.profile)}>
         {showingEvidence ? <figure className="process-evidence-preview">
@@ -352,7 +370,7 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
           <figcaption>
             <span>原片 {evidenceFrame.time.toFixed(2)} 秒 · 第 {selectedAttempt?.shotAttempt || selectedAttempt?.number || 1} 轮</span>
             {selectedAttempt?.videoUrl && <div className="process-evidence-actions">
-              <button className="button button-primary" type="button" onClick={previewEvidenceClip}><Film size={14} />在此预览原片</button>
+              <GlassButton onClick={previewEvidenceClip}><Film size={14} />在此预览原片</GlassButton>
               <a className="text-button" href={`${selectedAttempt.videoUrl}#t=${evidenceFrame.time}`} target="_blank" rel="noreferrer">新标签页打开 <ArrowUpRight size={14} /></a>
             </div>}
           </figcaption>
@@ -365,14 +383,13 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
           <span className="output-playhead" style={{ left: `${Math.min(100, Math.max(0, currentTime / Math.max(timelineDuration, 1) * 100))}%` }} />
         </div>
       </>}
-      {!!job?.attempts?.length && <AttemptGallery job={job} selected={showingFinal ? null : selectedAttempt} onSelect={openAttempt} onAdopt={onTakeAdopted} voiceVersionId={voiceVersionId} />}
-      {frames.length > 0 && <div className="qc-strip">
+      {tab === 'review' && frames.length > 0 && <div className="qc-strip">
         <div className="qc-strip-heading"><strong><ScanEye size={15} /> 第 {selectedAttempt.shotAttempt || selectedAttempt.number} 轮质检抽帧</strong><span>{reviewModel}</span></div>
         <div className="qc-frame-list">{frames.map((frame) => {
           const issue = review?.issues?.find((item) => Math.abs(Number(item.time_seconds) - frame.time) <= 0.5);
-          const { start, scale } = shotTiming(job, selectedAttempt);
-          const time = showingFinal ? start + frame.time * scale : frame.time;
-          return <button key={frame.url} type="button" style={frameStyle(primaryFormat(job), job.profile)} className={`qc-frame ${issue ? 'has-issue' : ''} ${Math.abs(currentTime - time) < 0.3 ? 'selected' : ''}`} onClick={() => selectReviewFrame(frame)}>
+          const time = showingFinal ? composedShotTime(job, selectedAttempt.shotId, { scope: 'raw', time: frame.time }) : frame.time;
+          const active = time != null && Math.abs(currentTime - time) < 0.3;
+          return <button key={frame.url} type="button" style={frameStyle(primaryFormat(job), job.profile)} aria-pressed={active} className={`qc-frame ${issue ? 'has-issue' : ''} ${active ? 'selected' : ''}`} onClick={() => selectReviewFrame(frame)}>
             <img src={frame.url} alt={`${frame.time.toFixed(2)} 秒质检画面`} loading="lazy" />
             <span>{frame.time.toFixed(2)}s{issue ? ' · 问题帧' : ''}</span>
           </button>;
@@ -380,15 +397,24 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
       </div>}
     </section>
 
-    <section className="process-flow-panel">
-      <div className="process-panel-heading">
-        <h2>{inspectorStage === 'review' ? '画面质检' : '生成过程'}</h2>
-        {showProgress && <div className="process-total-progress" aria-hidden="true">
+    <section className="process-flow-panel" aria-label={inspectionTabs.find(({value}) => value === tab).label}>
+      {tab === 'review' && <>
+        {job && <QualityOverview job={job} selectedAttempt={selectedAttempt} onSelect={openReview} />}
+      {selectedAttempt && <QualityDetails job={job} attempt={selectedAttempt} onFrame={selectReviewFrame} onSeek={inspectOriginal} onRevise={onRevise}
+        diagnostic={observations[selectedAttempt.number]} onAnalysis={(number, result) => setObservations((current) => ({ ...current, [number]: result }))}
+        currentTime={showingFinal ? undefined : currentTime} />}
+      </>}
+      {tab === 'versions' && (job?.attempts?.length ? <AttemptGallery key={selectedAttempt?.shotId || 'initial'} job={job} selected={selectedAttempt} onSelect={openAttempt} onAdopt={onTakeAdopted} voiceVersionId={voiceVersionId} />
+        : <p className="journey-note">生成原片后可以在这里切换版本。</p>)}
+      {tab === 'workflow' && <>
+      {showProgress && <>
+        <div className="process-total-progress" aria-hidden="true">
           <span className="panel-kicker">任务总进度</span>
           <strong className="process-percent">{progress}%</strong>
-        </div>}
-      </div>
-      {showProgress && <progress className={`process-progress ${job.status}`} aria-label="任务总进度" max="100" value={progress} />}
+        </div>
+        <HaloProgress label="任务总进度" value={progress} />
+      </>}
+      {job?.studio&&<StudioPanel job={job}/>}
       {job && <CollaborationFlow job={{ ...job, visualDiagnostics: { ...job.visualDiagnostics, ...observations } }}
         active={selectedStage} onSelect={setSelectedStage} />}
       {selectedStage === 'frames' && <div className="collab-frame-evidence">
@@ -397,15 +423,20 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
           <figcaption>{shot.label}</figcaption>
         </figure>)}
       </div>}
-      {job && <QualityOverview job={job} selectedAttempt={selectedAttempt} onSelect={openReview} />}
-      {selectedAttempt && inspectorStage === 'review' && <QualityDetails job={job} attempt={selectedAttempt} onFrame={selectReviewFrame} onSeek={inspectOriginal} onRevise={onRevise}
-        onAnalysis={(number, result) => setObservations((current) => ({ ...current, [number]: result }))}
-        currentTime={showingFinal ? undefined : currentTime} />}
       <div className="step-inspector">
-        <div className="step-inspector-heading"><span className={`model-label ${activeModel.toLowerCase().replaceAll('.', '').replaceAll(' ', '-')}`}>{activeModel}</span><strong>{activeStep.label}</strong>{job && <small>{stepDuration(inspectorStage)}</small>}</div>
+        <div className="step-inspector-heading">{activeModel && <span className="model-label">{activeModel}</span>}<strong>{job.candidateCount>1 && activeStep.key==='revision'?'候选组合择优':activeStep.label}</strong>{job && <small>{stepDuration(inspectorStage)}</small>}</div>
         {!job ? <p>选择一条运行记录后，可以查看实际模型输入、生成轮次、质检帧和合成结果。</p>
           : selectedStage === 'prepare' ? <div className="inspector-facts"><span>商品<strong>{job.product?.name || '未命名商品'}</strong></span><span>目标受众<strong>{job.product?.audience || '未指定'}</strong></span><span>画幅比例<strong>{outputFormats[primaryFormat(job)].label}</strong></span>{job.profile?.width && job.profile?.height && <span>生成分辨率<strong>{job.profile.width} × {job.profile.height}</strong></span>}<span>实验 Seed<strong>{job.seed}</strong></span>{job.conditioning && <details className="conditioning-preview"><summary>查看 Wan 实际参考帧</summary><div className="conditioning-images"><figure><img alt="原商品参考图" src={job.assetId ? `/api/assets/${job.assetId}/image` : imageAsset}/><figcaption>原图 · {job.conditioning.sourceWidth} × {job.conditioning.sourceHeight}</figcaption></figure><figure><img alt="Wan 实际收到的参考帧" src={job.conditioning.url}/><figcaption>{job.conditioning.padded ? '补边保全画面' : '同比例缩放'} · {job.conditioning.width} × {job.conditioning.height}</figcaption></figure></div></details>}</div>
-            : inspectorStage === 'wan' ? <div className="attempt-inspector">{selectedAttempt?.prompt && <details><summary>本轮画面指令</summary><p>{selectedAttempt.prompt}</p></details>}{selectedAttempt?.startGuide && <StartGuidePreview attempt={selectedAttempt} />}{selectedAttempt?.continuity && <ContinuityPreview attempt={selectedAttempt} />}</div>
+            : inspectorStage === 'wan' ? <div className="attempt-inspector">{selectedAttempt?.prompt && <details><summary>本轮生成输入</summary>
+                <p>{selectedAttempt.prompt}</p>
+                {selectedAttempt.generationInput && <dl className="quality-checks">
+                  <div><dt>参考方式</dt><dd>{selectedAttempt.generationInput.source === 'product-reference' ? '商品参考图' : '场景描述'}</dd></div>
+                  {selectedAttempt.generationInput.renderPrompt && <div><dt>实际画面指令</dt><dd>{selectedAttempt.generationInput.renderPrompt}</dd></div>}
+                  {selectedAttempt.generationInput.firstFrame && <div><dt>起始构图</dt><dd>{selectedAttempt.generationInput.firstFrame.automatic ? '上一镜尾帧' : '使用确认的首帧'}</dd></div>}
+                  {selectedAttempt.generationInput.lastFrame && <div><dt>动作终点</dt><dd>使用确认的尾帧</dd></div>}
+                  {selectedAttempt.generationInput.soundPrompt && <div><dt>现场声</dt><dd>{selectedAttempt.generationInput.soundPrompt}</dd></div>}
+                </dl>}
+              </details>}{selectedAttempt?.startGuide && <StartGuidePreview attempt={selectedAttempt} />}{selectedAttempt?.continuity && <ContinuityPreview attempt={selectedAttempt} />}</div>
               : inspectorStage === 'review' ? review ? <div className="review-inspector">{review.reason && <p>{review.reason}</p>}{review.consistencyWarning && <p className="warning-copy">{review.consistencyWarning}</p>}</div> : <p>{job.mode === 'baseline' ? '本次未启用画面质检。' : '质检完成后可查看结果。'}</p>
               : selectedStage === 'revision' ? <div className="revision-inspector">
                 {job.mode === 'baseline' ? <p>单向基线不执行质检返工。</p> : (job.storyboard?.shots || []).filter((shot) => shot.kind === 'wan').map((shot) => {
@@ -439,6 +470,7 @@ export default function ProcessWorkspace({ job, initialShotId, onRevise, onTakeA
           </li>)}
         </ul>
       </details>}
+      </>}
     </section>
   </main>;
 }

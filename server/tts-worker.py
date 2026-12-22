@@ -36,6 +36,35 @@ DIRECTIONS = {
 }
 
 
+# Each commercial voice gets a single synthetic casting take, reused across shots.
+CAST = {
+    "campaign": ("标准普通话，年轻女广告配音员，音色明亮通透，声音饱满有弹性，微笑着说，有感染力，录音棚干声。", 923,
+                 "想出发，就现在。带上好心情，去迎接每一个崭新的早晨。"),
+    "cinema": ("标准普通话，成熟男性商业广告旁白，中低音，磁性醇厚，吐字清晰有力度，从容自信，录音棚干声。", 2753,
+               "每一次出发，都有自己的方向。向前一步，去发现更大的世界。"),
+}
+AD_DELIVERY = {
+    "opening": "第一拍有吸引力，重读关键词，语气微扬。",
+    "middle": "前半句轻快，转折后放慢，强调最后一个意群。",
+    "closing": "品牌名逐字清楚，短暂停顿，最后一句坚定落下，干净收音。",
+}
+cast_audio = {}
+
+
+def commercial_take(speaker, text, delivery, compact, seed):
+    role, cast_seed, sample = CAST[speaker]
+    if speaker not in cast_audio:
+        mx.random.seed(cast_seed)
+        parts = list(model.generate(sample, instruct=role, max_tokens=150))
+        cast_audio[speaker], _ = prepared_audio(parts)
+    direction = AD_DELIVERY.get(delivery, AD_DELIVERY["middle"])
+    if compact:
+        direction += "缩短停顿，语速利落。"
+    mx.random.seed(seed)
+    return list(model.generate(text, instruct=role + direction, ref_audio=cast_audio[speaker],
+                               max_tokens=max(120, 4 * len(text) + 10)))
+
+
 def directed_speech(text, direction, reference=None):
     options = {}
     if engine == "ming":
@@ -56,15 +85,12 @@ with contextlib.redirect_stdout(sys.stderr):
     model = load_model(sys.argv[1])
     mx.eval(model.parameters())
     reference = None
-    if engine != "qwen":
+    if engine == "ming":
         mx.random.seed(7913)
         audio, rate = prepared_audio(directed_speech(
             REFERENCE_TEXT, "像在和朋友讲一件刚发生的事，带真实停顿。"
         ), lead=7, tail=10)
-        if engine == "ming":
-            reference = mx.array(audio)
-        else:
-            reference = audio
+        reference = mx.array(audio)
 
 send({"ready": True})
 for line in sys.stdin:
@@ -75,13 +101,22 @@ for line in sys.stdin:
         seed = int.from_bytes(hashlib.sha256(f"{speaker}\0{style}\0{text}".encode()).digest()[:4])
         with contextlib.redirect_stdout(sys.stderr):
             mx.random.seed(seed)
-            if engine == "qwen":
+            if engine == "vox" and speaker in CAST:
+                samples = commercial_take(speaker, text, request.get("delivery"), request.get("compact"), seed)
+                audio, rate = prepared_audio(samples, lead=7, tail=12)
+            elif engine == "qwen":
                 samples = list(model.generate_custom_voice(
                     text=text, speaker=speaker, language="Chinese", instruct=style,
                     max_tokens=min(420, 75 + 4 * len(text)), temperature=0.75, verbose=False,
                 ))
                 audio, rate = prepared_audio(samples)
             else:
+                if engine == "vox" and reference is None:
+                    mx.random.seed(7913)
+                    reference, _ = prepared_audio(directed_speech(
+                        REFERENCE_TEXT, "像在和朋友讲一件刚发生的事，带真实停顿。"
+                    ), lead=7, tail=10)
+                    mx.random.seed(seed)
                 direction = DIRECTIONS.get(request.get("delivery"), DIRECTIONS["middle"])
                 if request.get("compact"):
                     direction += "稍快读完，缩短停顿。"

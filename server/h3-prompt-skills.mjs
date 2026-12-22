@@ -11,5 +11,9 @@ const brand = {
 };
 
 export function h3PromptSkill(tone) {
-  return tone === '极简质感' ? minimalist : brand;
+  const style = tone === '极简质感' ? minimalist : brand;
+  return {
+    ...style,
+    shot: style.shot + '对手部特写，用具体动作呈现情绪。按实际创意明确几只手、从哪侧入画、可见衣袖的颜色、接触位置和运动方向。若仅一只手完成动作，英文指令明确只让该手与衣袖入镜。开头交代相机高度与视角，运镜用可观察的主体位置变化描述。'
+  };
 }

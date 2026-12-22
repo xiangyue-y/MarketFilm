@@ -10,10 +10,20 @@ export function createPlannerClient({ baseUrl, modelId, reasoningEffort, token }
       signal: AbortSignal.timeout(timeout),
       redirect: 'error',
     });
-    const response = await send().catch((error) => {
+    const started=Date.now();
+    let response;
+    try {
+      response = await send();
+    } catch (error) {
       if (!(error instanceof TypeError) || error.message !== 'fetch failed') throw error;
-      return send();
-    });
+    }
+    // Retry a transient gateway/connection failure once, never a refusal or a client error.
+    if (!response || [502, 503, 504].includes(response.status)) {
+      await response?.body?.cancel();
+      if(Date.now()-started>timeout/2) throw new DOMException('GPT 响应超时，请稍后重试。','TimeoutError');
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      response = await send();
+    }
     if (!response.ok) throw new Error(`GPT 接口返回 HTTP ${response.status}。`);
     return response.json();
   }
@@ -55,5 +65,20 @@ export function createPlannerClient({ baseUrl, modelId, reasoningEffort, token }
     throw new Error('GPT 未返回有效的 JSON 对象。');
   }
 
-  return { ask, probe };
+  // Stateless Responses requests keep each role's transcript isolated.
+  async function choose({system,context,tools,images=[]}) {
+    const content=[{type:'input_text',text:JSON.stringify(context)}];
+    for(const file of images){
+      const jpeg=await sharp(file).rotate().resize({width:1024,height:1024,fit:'inside',withoutEnlargement:true}).jpeg().toBuffer();
+      content.push({type:'input_image',image_url:'data:image/jpeg;base64,'+jpeg.toString('base64'),detail:'auto'});
+    }
+    const response=await request('responses',150000,{
+      model:modelId,instructions:system,reasoning:{effort:reasoningEffort},store:false,
+      input:[{role:'user',content}],tools,tool_choice:'required',parallel_tool_calls:false,max_output_tokens:5000
+    });
+    const calls=response.output?.filter(x=>x.type==='function_call')||[];
+    if(response.status!=='completed'||calls.length!==1)throw Error('本次没有返回唯一的工具调用。');
+    return {name:calls[0].name,args:JSON.parse(calls[0].arguments)};
+  }
+  return { ask, probe, choose };
 }

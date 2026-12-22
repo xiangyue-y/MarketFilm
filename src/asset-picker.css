@@ -1,0 +1,114 @@
+.asset-picker {
+  min-width: 0;
+  display: grid;
+  gap: 9px;
+}
+.asset-picker-bar,
+.asset-filter,
+.asset-filter > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.asset-picker-bar,
+.asset-filter {
+  justify-content: space-between;
+}
+.asset-picker-bar strong {
+  font-size: 13px;
+}
+.asset-tiles {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 9px;
+  min-width: 0;
+}
+.asset-tile {
+  position: relative;
+  display: grid;
+  min-width: 0;
+  overflow: hidden;
+  padding: 2px;
+  border: 1px solid #c9d7ff25;
+  background: #09132e52;
+  color: #dce6ff;
+  border-radius: 13px;
+  cursor: pointer;
+}
+.asset-tile:hover,
+.asset-tile:focus-visible {
+  border-color: #cbd7ff;
+}
+.asset-tile[aria-pressed='true'] {
+  border-color: #b7c7ff;
+  box-shadow: 0 0 0 2px #98a7ff42;
+}
+.asset-picker .asset-tile img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: none;
+  aspect-ratio: 1.4;
+  object-fit: cover;
+  border-radius: 10px;
+}
+.asset-tile i {
+  position: absolute;
+  right: 7px;
+  top: 7px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: #1d2646;
+  background: #c8d7ff;
+}
+.asset-tile span {
+  padding: 6px;
+  font-size: 12px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.asset-modal .asset-tiles {
+  grid-template-columns: repeat(auto-fill, minmax(min(134px, 100%), 1fr));
+}
+.asset-modal .asset-tile img {
+  aspect-ratio: 1;
+  object-fit: contain;
+}
+.asset-filter {
+  margin: 14px 0;
+}
+.asset-filter .catalog-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.asset-filter input {
+  min-width: 0;
+}
+.asset-filter button {
+  padding: 6px 9px;
+  border: 1px solid #adbbee33;
+  border-radius: 10px;
+  background: #192442;
+  color: #dae0f3;
+  font-size: 12px;
+  cursor: pointer;
+}
+.asset-filter button[aria-pressed='true'] {
+  color: #161e3d;
+  background: #c4d0fc;
+}
+@media (max-width: 540px) {
+  .asset-tiles {
+    gap: 6px;
+  }
+  .asset-modal .asset-tiles {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

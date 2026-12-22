@@ -9,6 +9,10 @@ const unavailableLabels = {
   unclear: '当前取样无法确认商品位置',
 };
 const secondsLabel = (seconds) => Number(seconds.toFixed(3)).toString();
+const trackingFailureLabels = {
+  mask: '商品遮挡或分割不稳定', subject_points: '商品关键点不足', background_points: '背景关键点不足',
+  camera_fit: '机位变化无法稳定估计', subject_fit: '商品结构变化无法稳定估计', appearance: '商品未入画或外观匹配不足',
+};
 
 function chartTicks(duration) {
   const step = duration <= 6 ? 1 : 2;
@@ -28,6 +32,10 @@ function SignalTrace({ points, field, duration, min, max, threshold }) {
     const element = canvas.current;
     const context = element.getContext('2d');
     if (!context) return undefined;
+    const theme = getComputedStyle(element);
+    const grid = theme.getPropertyValue('--line').trim();
+    const thresholdColor = theme.getPropertyValue('--soft-muted').trim();
+    const signal = theme.getPropertyValue(field === 'similarity' ? '--accent' : '--mint').trim();
     function draw() {
       const ratio = window.devicePixelRatio || 1;
       const width = element.clientWidth;
@@ -38,23 +46,22 @@ function SignalTrace({ points, field, duration, min, max, threshold }) {
       const x = (time) => time / duration * (width - 2) + 1;
       const y = (value) => height - 5 - (value - min) / (max - min) * (height - 10);
       context.lineWidth = 1;
-      context.strokeStyle = '#e5e7f0';
+      context.strokeStyle = grid;
       for (const time of chartTicks(duration)) {
         context.beginPath();
         context.moveTo(x(time), 0);
         context.lineTo(x(time), height);
         context.stroke();
       }
-      context.strokeStyle = '#b7bed3';
+      context.strokeStyle = thresholdColor;
       context.setLineDash([3, 4]);
       context.beginPath();
       context.moveTo(0, y(threshold));
       context.lineTo(width, y(threshold));
       context.stroke();
       context.setLineDash([]);
-      const color = field === 'similarity' ? '#534db5' : '#187962';
-      context.strokeStyle = color;
-      context.fillStyle = color;
+      context.strokeStyle = signal;
+      context.fillStyle = signal;
       context.lineWidth = 2;
       context.beginPath();
       let connected = false;
@@ -82,25 +89,26 @@ function SignalTrace({ points, field, duration, min, max, threshold }) {
   return <canvas className="diagnostic-trace" ref={canvas} aria-hidden="true" />;
 }
 
-export default function QualityTimeline({ jobId, attemptNumber, issues, categories, onSeek, onRevise, onAnalysis, currentTime }) {
-  const [data, setData] = useState(null);
+export default function QualityTimeline({ jobId, attemptNumber, issues, categories, onSeek, onRevise, onAnalysis, currentTime, cached }) {
+  const [data, setData] = useState(cached || null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [selection, setSelection] = useState(null);
   const request = useRef(null);
   useEffect(() => () => request.current?.abort(), []);
 
-  async function analyze() {
+  async function analyze(neural = false) {
     const controller = new AbortController();
     request.current = controller;
     setLoading(true);
     setError('');
     try {
-      const response = await fetch(`/api/jobs/${jobId}/attempts/${attemptNumber}/diagnostics`, { method: 'POST', signal: controller.signal });
+      const response = await fetch(`/api/jobs/${jobId}/attempts/${attemptNumber}/diagnostics`, { method: 'POST', signal: controller.signal,
+        headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tracking: neural ? 'neural' : 'fast' }) });
       const json = await response.json();
       if (!response.ok) throw new Error(json.error || '原片分析失败，请重试。');
       setData(json);
-      onAnalysis?.({ appearance: json.appearance, elapsedMs: json.elapsedMs });
+      onAnalysis?.(json);
       setSelection(null);
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure.message);
@@ -138,7 +146,7 @@ export default function QualityTimeline({ jobId, attemptNumber, issues, categori
   return <section className="diagnostic-timeline" aria-label="原片诊断时间轴">
     <div className="diagnostic-title">
       <h4><Activity size={16} aria-hidden="true" />诊断时间轴</h4>
-      {(!data || data.appearance === 'unavailable') && <button type="button" className="button button-secondary" disabled={loading} onClick={analyze}>
+      {(!data || data.appearance === 'unavailable' || data.track?.status === 'unavailable') && <button type="button" className="button button-secondary" disabled={loading} onClick={() => analyze()}>
         {loading ? <><LoaderCircle size={15} aria-hidden="true" className="spin" />正在分析</> : data ? '重试商品分析' : '分析这轮原片'}
       </button>}
     </div>
@@ -146,6 +154,34 @@ export default function QualityTimeline({ jobId, attemptNumber, issues, categori
     {loading && <p role="status">正在抽帧并定位商品，首次分析耗时取决于 GPT 响应，已分析的原片可复用结果。</p>}
     {error && <p role="alert">{error}</p>}
     {data && <>
+      {data.deepTrackingAvailable && data.track?.tracker !== 'CoTracker3' && data.track?.segmentation !== 'SAM 2' &&
+        <button type="button" className="text-button" disabled={loading} onClick={() => analyze(true)}>用深度模型复查轨迹</button>}
+      {data.track && <details className="quality-rules">
+        <summary>商品轨迹{data.track.coverage != null && ` · 有效覆盖 ${data.track.coverage}%`}</summary>
+        {data.track.reason && <p>{data.track.reason}</p>}
+        {data.track.coverage < 75 && Object.keys(data.track.failures || {}).length > 0 && <p>
+          主要缺失原因　{Object.entries(data.track.failures).sort((a, b) => b[1] - a[1]).slice(0, 2)
+            .map(([key, count]) => `${trackingFailureLabels[key] || key}（${count} 个取样）`).join('、')}
+        </p>}
+        {Number.isFinite(data.track.referenceSimilarity) && data.track.referenceSimilarity < .55 &&
+          <p>起始区域与参考商品的相似度较低，轨迹可查看，商品身份需要核对。</p>}
+        {data.track.tracker && <p>{data.track.tracker}{data.track.segmentation === 'SAM 2' && ' · SAM 2 商品掩膜'} · 已估计并扣除背景位移</p>}
+        {data.track.action && <p>
+          {data.track.action.label} · {{observed:'检测到预期变化',opposite:'检测到相反变化',uncertain:'证据不足'}[data.track.action.status]}
+          {data.track.action.reason && ` · ${data.track.action.reason}`}
+          {Number.isFinite(data.track.action.end) && <button type="button" className="text-button" onClick={() => onSeek(data.track.action.end)}>定位终态画面</button>}
+        </p>}
+        {data.track.geometry?.map(({start,end}) => <p key={start}>
+          <button type="button" className="text-button" onClick={() => onSeek(start)}>{start.toFixed(2)}–{end.toFixed(2)} 秒 ↗</button>
+          结构点相对位置变化，结合视角与遮挡查看。
+        </p>)}
+        {data.track.points?.some(point => point.dx != null) &&
+          <div className="frame-note-actions">
+            {data.track.points.filter((point, index) => index % 4 === 0 && point.dx != null).slice(0, 14)
+              .map(point => <button key={point.time} type="button" className="text-button" onClick={() => onSeek(point.time)}
+                title={`位移占参考商品长边的比例，横向 ${point.dx}，纵向 ${point.dy}；结构残差 ${point.shape}`}>{point.time.toFixed(2)} 秒</button>)}
+          </div>}
+      </details>}
       <div className="diagnostic-chart">
         <div className="diagnostic-lane"><strong>商品外观相似度</strong><small>{similarityMin} – 1</small></div>
         <div className="diagnostic-lane"><strong>画面运动幅度</strong><small>0 – {motionMax}%</small></div>

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { configureTracker } from './shot-tracking.mjs';
 import { diagnosticsVersion, measureVideoSignals } from './visual-diagnostics.mjs';
 
 const boxSchema = {
@@ -53,8 +54,8 @@ async function fileStamp(file) {
 export function createDiagnostics({ mediaRoot, storageRoot, modelPath, assets, askPlanner, plannerModel, updateJob }) {
   const cacheRoot = path.join(storageRoot, 'visual-diagnostics');
   const pending = new Map();
-
-  async function analyze(job, attempt) {
+  async function analyze(job, attempt, neural) {
+    const tracker = configureTracker(process.env, neural);
     if (!attempt?.videoUrl?.startsWith('/media/')) throw Object.assign(new Error('没有可分析的镜头原片。'), { status: 404 });
     const videoPath = path.join(mediaRoot, path.basename(attempt.videoUrl));
     const shot = job.storyboard?.shots?.find((item) => item.id === attempt.shotId);
@@ -62,9 +63,12 @@ export function createDiagnostics({ mediaRoot, storageRoot, modelPath, assets, a
     const referencePath = detailId ? assets.imagePath(detailId) : job.referencePath;
 
     try {
-      const [clip, ref, weights] = await Promise.all([fileStamp(videoPath), fileStamp(referencePath), fileStamp(modelPath)]);
+      const [clip, ref, weights, sam, cotracker] = await Promise.all([
+        fileStamp(videoPath), fileStamp(referencePath), fileStamp(modelPath), fileStamp(tracker.sam), fileStamp(tracker.cotracker),
+      ]);
+      const goal = job.directorPlan?.[attempt.shotId]?.edited ? undefined : job.directorPlan?.[attempt.shotId]?.trackingGoal;
       if (!clip) throw Object.assign(new Error('镜头原片文件已找不到。'), { status: 404 });
-      const key = createHash('sha256').update(JSON.stringify([diagnosticsVersion, clip, ref, weights, plannerModel, job.product?.name])).digest('hex');
+      const key = createHash('sha256').update(JSON.stringify([diagnosticsVersion, clip, ref, weights, tracker, sam, cotracker, goal, plannerModel, job.product?.name])).digest('hex');
       const cache = path.join(cacheRoot, `${key}.json`);
       const cached = await fs.readFile(cache, 'utf8').then(JSON.parse).catch(() => null);
       if (cached?.version === diagnosticsVersion) return cached;
@@ -77,11 +81,11 @@ export function createDiagnostics({ mediaRoot, storageRoot, modelPath, assets, a
           try {
             const started = Date.now();
             const measured = await measureVideoSignals({
-              videoPath, referencePath: ref && referencePath, modelPath: weights && modelPath, directory,
+              videoPath, referencePath: ref && referencePath, modelPath: weights && modelPath, directory, tracker, goal,
               locateProduct: (reference, frames) => locateProduct(askPlanner, job.product?.name || '参考图中的商品', reference, frames),
             });
             const result = { ...measured, elapsedMs: Date.now() - started, analyzedAt: new Date().toISOString() };
-            if (result.appearance !== 'unavailable') {
+            if (result.appearance !== 'unavailable' && result.track?.status !== 'unavailable') {
               const temp = path.join(directory, 'diagnostics.json');
               await fs.writeFile(temp, JSON.stringify(result));
               await fs.rename(temp, cache);
@@ -101,17 +105,22 @@ export function createDiagnostics({ mediaRoot, storageRoot, modelPath, assets, a
     }
   }
 
-  return async (job, attempt) => {
-    const result = await analyze(job, attempt);
+  return async (job, attempt, { neural = false } = {}) => {
+    const available = configureTracker(process.env, true);
+    const deepTrackingAvailable = Boolean(available.python && (available.sam || available.cotracker));
+    if (neural && !deepTrackingAvailable) {
+      throw Object.assign(new Error('深度跟踪模型尚未安装。'), { status: 503 });
+    }
+    const result = await analyze(job, attempt, neural);
     const existing = job.visualDiagnostics?.[attempt.number];
     if (existing?.analyzedAt !== result.analyzedAt || existing?.appearance !== result.appearance) {
       const observation = {
         appearance: result.appearance, elapsedMs: result.elapsedMs, analyzedAt: result.analyzedAt,
-        samples: result.points.length,
+        samples: result.points.length, track: result.track?.action,
       };
       await updateJob(job, { visualDiagnostics: { ...job.visualDiagnostics, [attempt.number]: observation } });
     }
-    return result;
+    return { ...result, deepTrackingAvailable };
   };
 }
 
@@ -120,7 +129,7 @@ export function mountDiagnosticsRoutes(app, { jobs, diagnose }) {
     const job = jobs.get(request.params.id);
     const attempt = job?.attempts?.find((item) => item.number === Number(request.params.number));
     try {
-      return response.json(await diagnose(job, attempt));
+      return response.json(await diagnose(job, attempt, { neural: request.body?.tracking === 'neural' }));
     } catch (error) {
       return response.status(error.status || 500).json({ error: error.status ? error.message : '无法保存镜头诊断结果。' });
     }

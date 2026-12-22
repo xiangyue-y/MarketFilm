@@ -3,6 +3,7 @@ import { defaultAdDuration } from '../protocol/storyboard.mjs';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowDownToLine, ChevronRight, ImagePlus, LoaderCircle, Package, Plus, Trash2 } from 'lucide-react';
 import { batchFormats, createBatchArchive, deliverableJobs } from './batch-export.mjs';
+import GlassButton from './GlassButton.jsx';
 import { progressPercent } from './ui.jsx';
 
 const newRow = () => ({ id: crypto.randomUUID(), assetId: '', name: '', benefit: '', audience: '', callToAction: '' });
@@ -129,8 +130,10 @@ export default function BatchWorkspace({ active, ready, plannerReady, onOpenRun,
   }
 
   return <main className="batch-workspace" hidden={!active}>
+    <header className="journey-heading studio-page-heading batch-page-heading">
+      <div><h1 tabIndex={-1}>批量制作</h1><p>为每件商品选参考图与卖点，统一生成和导出。</p></div>
+    </header>
     <form className="batch-form sidebar-panel" onSubmit={submit}>
-      <div className="batch-heading"><div><span className="panel-kicker">批量工作台</span><h2>多商品制作</h2><p>为每件商品填写卖点并选择参考图。提交后逐件生成，已保存的素材可以继续用。</p></div></div>
       <input ref={input} hidden type="file" accept="image/png,image/jpeg,image/webp" onChange={(event) => { void saveImage(event.target.files?.[0]); event.target.value = ''; }} />
       <div className="batch-rows">{rows.map((row, index) => {
         const asset = assets.find((item) => item.id === row.assetId);
@@ -146,11 +149,11 @@ export default function BatchWorkspace({ active, ready, plannerReady, onOpenRun,
         </fieldset>;
       })}</div>
       <button className="button button-secondary batch-add" type="button" disabled={rows.length >= 8 || !editable} onClick={() => setRows((current) => [...current, newRow()])}><Plus size={15} />添加商品</button>
-      <div className="batch-actions"><label className="field-label">视频时长<select value={duration} disabled={!editable} onChange={(event) => setDuration(Number(event.target.value))}><option value={7}>7 秒</option><option value={15}>15 秒</option></select></label><label className="field-label">画幅比例<select value={outputFormat} disabled={!editable} onChange={(event) => setOutputFormat(event.target.value)}>{Object.entries(batchFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="field-label">策略<select value={mode} disabled={!editable} onChange={(event) => setMode(event.target.value)}><option value="audit">质检闭环</option><option value="baseline">单向基线</option></select></label><label className="batch-voice"><input type="checkbox" checked={narration} disabled={!editable} onChange={(event) => setNarration(event.target.checked)} />旁白与字幕</label><button className="button button-primary" disabled={!editable || !valid || !ready || (mode === 'audit' && !plannerReady)} type="submit">{submitting ? '正在提交' : `生成 ${rows.length} 条短片`}</button></div>
+      <div className="batch-actions"><label className="field-label">视频时长<select value={duration} disabled={!editable} onChange={(event) => setDuration(Number(event.target.value))}><option value={7}>7 秒</option><option value={15}>15 秒</option></select></label><label className="field-label">画幅比例<select value={outputFormat} disabled={!editable} onChange={(event) => setOutputFormat(event.target.value)}>{Object.entries(batchFormats).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label><label className="field-label">画面质检<select value={mode} disabled={!editable} onChange={(event) => setMode(event.target.value)}><option value="audit">质检并按需重拍</option><option value="baseline">跳过质检</option></select></label><label className="batch-voice"><input type="checkbox" checked={narration} disabled={!editable} onChange={(event) => setNarration(event.target.checked)} />旁白与字幕</label><GlassButton disabled={!editable || !valid || !ready || (mode === 'audit' && !plannerReady)} type="submit">{submitting ? '正在提交' : `生成 ${rows.length} 条短片`}</GlassButton></div>
       {message && <p className={failure ? 'batch-notice warning-copy' : 'batch-notice'} role="status">{message}</p>}
     </form>
     <section className="batch-progress sidebar-panel" aria-label="批量任务进度">
-      <div className="batch-heading"><div><span className="panel-kicker">出片进度</span><h2>批次记录</h2></div>{batch && <span className="process-percent">{done}/{batch.jobs.length}</span>}</div>
+      <div className="batch-heading"><div><h2>批次记录</h2></div>{batch && <span className="process-percent">{done}/{batch.jobs.length}</span>}</div>
       {serviceError && <p className="warning-copy" role="status">{serviceError}</p>}
       {batch ? <><label className="field-label">查看批次<select disabled={deliveryBusy} value={batch.id} onChange={(event) => setCurrentBatchId(event.target.value)}>{batches.map((item) => <option key={item.id} value={item.id}>{new Date(item.createdAt).toLocaleString('zh-CN')} · {item.jobs.length} 件商品</option>)}</select></label>
       <div className="batch-delivery">

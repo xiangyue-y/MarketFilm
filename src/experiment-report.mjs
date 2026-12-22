@@ -20,7 +20,8 @@ export function experimentMarkdown(pairs, { hourlyRate, now = new Date() } = {})
   const cost = (wan) => rate != null && Number.isFinite(wan) ? `¥${(wan * rate / 3600).toFixed(3)}` : '—';
   const performance = pairs.filter((pair) => pair.method === 'independent');
   const shared = pairs.filter((pair) => pair.method === 'shared-first-round');
-  const creative = pairs.filter((pair) => pair.method === 'creative');
+  const planning = pairs.filter((pair) => pair.method === 'planning');
+  const creative = pairs.filter((pair) => ['creative', 'content'].includes(pair.method));
   const sections = [
     `# ${brandName}对照实验快照`,
     `导出时间（UTC）：${at}。含 ${pairs.length} 个对照组。`,
@@ -37,17 +38,21 @@ export function experimentMarkdown(pairs, { hourlyRate, now = new Date() } = {})
       table(['对照', '版本', '平均相似度', '商品定位点', '低运动占比', '低运动点', '分析镜头数'],
         pairs.filter((pair) => pair.visuals).flatMap((pair) => ['baseline', 'audit'].map((arm) => {
           const value = pair.visuals[arm];
-          const labels = pair.method === 'creative' ? ['固定双镜', '选案版']
+          const labels = pair.method === 'content' ? ['左侧成片', '右侧成片'] : pair.method === 'planning' ? ['H3 模板', 'GPT + H3'] : pair.method === 'creative' ? ['固定双镜', '选案版']
             : pair.method === 'shared-first-round' ? ['首轮版', '质检选片'] : ['直接生成', '质检闭环'];
           return [pairLabel(pair), labels[arm === 'audit' ? 1 : 0], num(value.mean, 3), `${value.locatedSamples}/${value.samples}`,
             value.lowMotion == null ? '—' : `${num(value.lowMotion * 100)}%`, `${value.low}/${value.motionSamples}`, `${value.diagnosedClips}/${value.totalClips}`];
         }))),
     ] : [],
     '## 人工盲评：逐组报告',
-    '只统计已提交或导入的人工盲评，三项评分均为 1–5 分。下面是每组的均分和偏好票数，差值为闭环减首轮或基线。没有评分的组不产生分数；少量分数只描述这些样片。',
-    ...[['同源画质：同次生成的首轮 vs 闭环选片', shared], ['独立运行画质：单向基线 vs 闭环', performance]].flatMap(([title, group]) => [
+    '只统计已提交或导入的人工盲评，三项评分均为 1–5 分。下面是每组的均分和偏好票数，差值为后者减前者。没有评分的组不产生分数；少量分数只描述这些样片。',
+    ...[
+      ['同源画质', shared, '首轮版', '质检选片版'],
+      ['独立运行画质', performance, '直接生成', '自动质检'],
+      ['单模型与多模型策划', planning, 'H3 模板分镜', 'GPT + H3'],
+    ].flatMap(([title, group, before, after]) => [
       `### ${title}`,
-      group.length ? table(['对照', '票数', ...reviewMetrics.map(([, label]) => `${label}（首轮/基线 → 闭环；差值）`), '偏好（首轮/基线 / 闭环 / 无明显差别）'], group.map((p) => {
+      group.length ? table(['对照', '票数', ...reviewMetrics.map(([, label]) => `${label}（${before} → ${after}，差值）`), `偏好（${before} / ${after} / 无明显差别）`], group.map((p) => {
         const n = p.votes || 0;
         return [pairLabel(p), n, ...reviewMetrics.map(([key]) => {
           const a = p.audit.means?.[key], b = p.baseline.means?.[key];
@@ -58,13 +63,15 @@ export function experimentMarkdown(pairs, { hourlyRate, now = new Date() } = {})
     ...creative.flatMap((pair) => {
       const { baseline, audit } = pair;
       const responses = pair.recallResponses ?? [];
+      const content = pair.method === 'content';
+      const labels = content ? ['左侧成片', '右侧成片'] : ['固定双镜', '选案版'];
       return [
         `## 创意流程对照 · ${pairLabel(pair)}`,
-        `选用提案「${cell(pair.proposal.title)}」。两组使用同一 8 秒结构、参考图、H3 参数、Seed、配音配置与 GPT 质检策略。固定双镜组直接生成分镜，选案组在分镜前从三个创意中选一案。`,
-        `评阅顺序随机。每条先看 2 秒并答续看意愿，然后看全片做自由复述。完成两条复述后才显示确认卖点。`,
+        content ? '配对使用同商品、同卖点、同时长、同画幅成片。续看与回忆统计只计随机分配的首看版本。' : `选用提案「${cell(pair.proposal?.title)}」。两组使用同一 8 秒结构、参考图、H3 参数、Seed、配音配置与 GPT 质检策略。`,
+        `评阅顺序随机。每条先看 ${pair.openingSeconds || 2} 秒并答续看意愿，然后看全片做自由复述。完成两条复述后才显示确认卖点。`,
         `确认卖点为「${cell(pair.facts.join('、'))}」。复述准确须覆盖核心信息，允许同义表达。统计分母为已判读人数，两组均保留原始作答和盲评顺序。`,
-        table(['指标', '固定双镜', '选案版'], [
-          ['前两秒愿意续看', ...[baseline, audit].map((arm) => pair.votes ? `${arm.continueCount}/${pair.votes}` : '待盲评')],
+        table(['指标', ...labels], [
+          ['开场后愿意续看', ...[baseline, audit].map((arm) => arm.firstViews ? `${arm.continueCount}/${arm.firstViews}` : '待盲评')],
           ['准确复述卖点', ...[baseline, audit].map((arm) => arm.recallGraded ? `${arm.recallCorrect}/${arm.recallGraded}` : '待判读')],
           ['提案生成（秒）', num(baseline.proposalSeconds), num(audit.proposalSeconds)],
           ['分镜策划（秒）', num(baseline.storyboardSeconds), num(audit.storyboardSeconds)],
@@ -75,13 +82,14 @@ export function experimentMarkdown(pairs, { hourlyRate, now = new Date() } = {})
         ]),
         '耗时不含排队与用户选案时间。单商品、单 Seed 的成片用于检验这组素材，两版可能受视频生成随机性和观看顺序影响。',
         '### 逐份作答',
-        responses.length ? table(['回执', '观看位置', '版本', '愿意续看', '卖点复述原文', '判读'], responses.flatMap((review, index) =>
+        responses.length ? table(['回执', '观看位置', '版本', '愿意续看', '卖点复述原文', ...(content ? ['故事复述'] : []), '判读'], responses.flatMap((review, index) =>
           review.answers.map((answer, slot) => [
             index + 1,
             ['A', 'B'][slot],
-            ({ baseline: '固定双镜', audit: '选案版' })[review.order?.[slot]] ?? '—',
+            ({ baseline: labels[0], audit: labels[1] })[review.order?.[slot]] ?? '—',
             ({ yes: '是', no: '否' })[review.continueWatching?.[slot]] ?? '—',
             cell(answer),
+            ...(content ? [cell(review.stories?.[slot] || '')] : []),
             ({ correct: '准确', incorrect: '不准确' })[review.grading?.[slot]] ?? '待判读',
           ])
         )) : '当前有效回执 0 份。',

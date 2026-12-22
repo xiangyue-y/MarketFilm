@@ -1,3 +1,4 @@
+import { normalizeFrameContext } from '../protocol/opening-frame.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -68,10 +69,11 @@ export async function restoreProduct(source, result, mask) {
   return sharp(generated, { raw: { width, height, channels: 4 } }).png().toBuffer();
 }
 
-export async function mountImageJobs(app, { directory, assets, sampleImage, comfyUrl, connect, translate, planOpeningFrame }) {
+export async function mountImageJobs(app, { directory, assets, sampleImage, comfyUrl, connect, translate, planOpeningFrame, reviewOpeningFrame }) {
   await fs.mkdir(directory, { recursive: true });
   const jobs = new Map();
   const queue = [];
+  const pendingReviews = new Map();
   let active = false;
   const address = process.env.IMAGE_COMFY_URL?.trim();
   const endpoint = address ? URL.parse(address.replace(/\/?$/, '/')) : null;
@@ -173,7 +175,7 @@ export async function mountImageJobs(app, { directory, assets, sampleImage, comf
           prompt = `Use the first reference for the product design and the cropped second reference for the person's face, hair and clothes. Render the shot described here: ${prompt}`;
         }
       }
-      if (!continuityInput) prompt = `Use the product design in the reference image. ${prompt}`;
+      if (!continuityInput) prompt = `Match the reference subject exactly. Follow the new viewpoint, staging and framing below. ${prompt}`;
     } else if (/\p{Script=Han}/u.test(prompt)) {
       job.message = '正在整理中文图像指令…';
       try { prompt = await translate(prompt, job.mode); }
@@ -267,6 +269,28 @@ export async function mountImageJobs(app, { directory, assets, sampleImage, comf
     return response.set('Cache-Control', 'no-store').json({ job });
   });
 
+  app.post('/api/image-jobs/:id/review', async (request, response) => {
+    const job = jobs.get(request.params.id);
+    const candidate = job?.candidates?.find((asset) => asset.id === request.body?.assetId);
+    if (job?.mode !== 'storyboard' || job.status !== 'completed' || !candidate) {
+      return response.status(404).json({ error: '没有可检查的分镜首帧。' });
+    }
+    if (job.frameReviews?.[candidate.id]) return response.json({ review: job.frameReviews[candidate.id] });
+    const key = job.id + ':' + candidate.id;
+    let work = pendingReviews.get(key);
+    if (!work) {
+      work = reviewOpeningFrame({ source: assets.imagePath(job.sourceId), frame: assets.imagePath(candidate.id), prompt: job.prompt, feedback: job.feedback, context:job.context, format:job.format })
+        .then(async (review) => {
+          job.frameReviews = { ...job.frameReviews, [candidate.id]: review };
+          await save(job);
+          return review;
+        }).finally(() => pendingReviews.delete(key));
+      pendingReviews.set(key, work);
+    }
+    try { return response.json({ review: await work }); }
+    catch { return response.status(502).json({ error: '暂时无法核对首帧，请直接检查商品和动作起点，或稍后重试。' }); }
+  });
+
   app.post('/api/image-jobs', async (request, response) => {
     try {
       const { mode, sourceId, region: inputRegion, count, format, protect, background, shotLabel, feedback, continuityId } = request.body || {};
@@ -296,7 +320,7 @@ export async function mountImageJobs(app, { directory, assets, sampleImage, comf
       if (storyboard && continuityId && !continuity) throw new Error('上一镜确认图不存在，请重新选择。');
       const job = {
         id: crypto.randomUUID(), mode, prompt, format, count, region, protect: Boolean(region && protect === true), background: background === true, model: imageModel.name,
-        ...(storyboard && { shotLabel: shotLabel.trim(), feedback: feedback?.trim(), continuityId: continuity?.id }),
+        ...(storyboard && { context:normalizeFrameContext(request.body.context), shotLabel: shotLabel.trim(), feedback: feedback?.trim(), continuityId: continuity?.id }),
         sourceId: source?.id, sourceWidth: source?.width, sourceHeight: source?.height,
         rootId: source ? source.generation?.rootId || source.id : undefined,
         seed: crypto.randomInt(1, 2_147_483_646), status: 'queued', message: '等待图像制作…', createdAt: new Date().toISOString(),

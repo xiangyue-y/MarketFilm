@@ -1,0 +1,23 @@
+.ref-ad summary svg{vertical-align:middle}
+.ref-ad video{width:100%;max-height:200px;background:#090b13;border-radius:12px;margin-top:10px}
+.ref-ad p,.ref-ad small{font-size:12px;line-height:1.6;color:var(--muted);margin:7px 0}
+.ref-ad .text-button+.text-button{margin-left:16px}
+.ref-strip{display:flex;gap:4px;margin:8px 0}
+.ref-strip button{flex-basis:0;min-width:38px;background:var(--control);border:1px solid #abb2ee38;color:inherit;border-radius:7px;padding:7px 0;font-size:11px;cursor:pointer}
+.ref-strip button[aria-pressed=true]{background:var(--accent-wash);border-color:var(--accent)}
+.ref-play{margin:0;display:flex;align-items:center;gap:12px;font-size:12px;color:var(--muted)}
+.ref-play video{width:min(38%,230px);max-height:145px;background:#080914;border-radius:10px;display:block}
+.creative-preview>.ref-play,.storyboard-editor>.ref-play{margin:10px 0}
+.concept-review{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted)}
+.concept-review b{font-weight:500;color:inherit;background:var(--control);padding:5px 9px;border-radius:8px}
+.ref-subs{height:14px;position:relative;background:#7980aa22;border-radius:5px}
+.ref-subs button{position:absolute;height:100%;min-width:2px;padding:0;background:#70cbbf99;border:1px solid var(--mint);border-radius:4px;cursor:pointer}
+
+@media(min-width:901px){.creative-options[data-count="2"]{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.concept-switch{max-width:100%;overflow-x:auto}
+.concept-switch button{white-space:nowrap}
+.rehearsal-picker{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:var(--muted);margin:8px 0}
+.rehearsal-picker select{background:var(--control);border:1px solid var(--line);border-radius:9px;color:inherit;max-width:100%;min-width:0;padding:7px}
+.rehearsal-clip{position:absolute;inset:0;background:#080914}
+.rehearsal-clip video{width:100%;height:100%;object-fit:contain;display:block}
+.rehearsal-clip span{position:absolute;top:10px;left:10px;background:#070b18bc;color:#fff;border-radius:16px;font-size:12px;padding:6px 11px}

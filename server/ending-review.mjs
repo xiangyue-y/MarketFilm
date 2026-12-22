@@ -56,7 +56,7 @@ export function applyEndingEvidence(review, endingCheck, { requireVisibleAction 
   if (unsupported.length) warnings.push('部分低分没有同类的对应证据，不用于选片或触发返工。');
   if (endingCheck.state === 'unclear') warnings.push('商品在结尾的状态未确认，需人工复核。');
   combined.unsupportedScoreFields = unsupported;
-  combined.approved = review.approved && !major && !unsupported.length && endingCheck.state === 'intact' && !actionIncomplete;
+  combined.approved = review.approved && !major && !unsupported.length && ['intact','scene'].includes(endingCheck.state) && !actionIncomplete;
   if (review.approved && major) warnings.push('模型通过标记与严重问题冲突，已阻止自动通过。');
   if (actionIncomplete) warnings.push('品牌故事镜头的关键动作须清楚可见，动作清晰度至少为 4 分。');
   if (warnings.length) combined.consistencyWarning = warnings.join('');

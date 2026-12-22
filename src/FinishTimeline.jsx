@@ -14,7 +14,7 @@ function TimingInput({ label, time, onCommit, disabled }) {
 }
 
 export default function FinishTimeline({
-  duration, time, onSeek, ready, shots, voice, captions, music, selected, onSelectCaption, onCaptionChange, onResetCaption, pending, thumbs,
+  duration, time, onSeek, ready, shots, voice, captions, music, selected, onSelectCaption, onCaptionChange, onResetCaption, pending, thumbs, onSelectShot, onMusic,
 }) {
   const [dragCue, setDragCue] = useState(null);
   const drag = useRef(null);
@@ -81,10 +81,12 @@ export default function FinishTimeline({
                 if (event.detail && moved.current) { moved.current = false; return; }
                 onSelectCaption(clip.shotId);
               }
+              if (kind === 'picture') onSelectShot?.(clip.id);
+              if (kind === 'music') onMusic?.();
               onSeek(clip.start);
             }}>
             {clip.thumb && <img src={clip.thumb} alt="" />}
-            <span>{clip.text}</span>
+            <span>{kind === 'picture' && clip.id === 'cta' ? '片尾' : clip.text}</span>
           </button>;
         }) : <span className="finish-lane-empty">{kind === 'voice' ? '无旁白' : kind === 'caption' ? '无字幕' : '无配乐'}</span>}
         <span className="finish-lane-playhead" style={{ left: 100 * time / duration + '%' }} aria-hidden="true" />

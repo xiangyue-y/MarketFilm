@@ -17,7 +17,7 @@ function stagesFor(job) {
   const reviews = owned.filter((attempt) => attempt.review);
   const diagnostics = Object.values(job.visualDiagnostics || {});
   const visualReady = diagnostics.filter((result) => result.appearance === 'ready');
-  const rework = owned.filter((attempt) => attempt.shotAttempt > 1);
+  const rework = owned.filter((attempt) => !attempt.variant && attempt.shotAttempt > 1);
   const logs = (...keys) => (job.logs || []).filter((entry) => keys.includes(entry.stage));
   const lastReview = reviews.at(-1)?.review;
   const plan = job.planProvenance;
@@ -57,7 +57,11 @@ function stagesFor(job) {
       detail: packaging.length ? `已导出 ${packaging.length} 个包装版本${laterRenders == null ? '' : `，记录的包装耗时 ${formatTime(laterRenders)}`}` : '输出画面、音轨与字幕',
       time: sumTimes(logs('ffmpeg').filter((entry) => entry.message === '视频轨道合成完成' || job.shotSelection).map((entry) => entry.elapsedMs)) },
   ];
-  const branch = { id: 'revision', icon: RotateCcw, label: '质检返工 ↺ 逐镜生成', model: logs('gpt_revision').length ? job.plannerModel : null,
+  const report=job.takeComparison;
+  const branch = job.candidateCount>1 ? {id:'revision',icon:Film,label:'候选组合择优',model:report?.semantic?job.plannerModel:null,
+    state:job.shotSelection?'reused':report?(report.semantic?'done':'warning'):ongoing?'waiting':'error',
+    detail:report?report.total+' 种组合 · '+report.eligible+' 种参考兼容 · '+(report.semantic?'已比较接镜':'衔接待核对'):'每镜 '+job.candidateCount+' 条，完成后比较接镜',
+    time:report?.elapsedMs} : { id: 'revision', icon: RotateCcw, label: '质检返工 ↺ 逐镜生成', model: logs('gpt_revision').length ? job.plannerModel : null,
     state: job.status === 'revising' ? 'current' : rework.length || job.userRevision ? 'done' : job.retryFailure ? 'warning' : 'skipped',
     detail: job.userRevision ? '按用户意见重拍指定镜头' : `自动重拍 ${rework.length} 次`,
     time: sumTimes(logs('gpt_revision').map((entry) => entry.elapsedMs)) };

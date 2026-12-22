@@ -8,9 +8,9 @@ export function renderOfflineReview(review) {
   return renderOfflineReviewSet([review]);
 }
 
-function creativeQuestions(openings) {
+function creativeQuestions(openings, openingSeconds, study) {
   return ['A', 'B'].map((slot, index) => `<section class="card research-step" data-creative-step${index ? ' hidden' : ''}>
-<h2>视频 ${slot} · 前 2 秒</h2>
+<h2>视频 ${slot} · 前 ${openingSeconds || 2} 秒</h2>
 <video controls playsinline preload="metadata" data-opening aria-label="视频 ${slot} 开场" src="${escape(openings[index])}"></video>
 <fieldset disabled data-intent><legend>看到开场后，你愿意继续看吗？</legend>
 <label><select name="${slot}_continue" required aria-label="视频 ${slot} 续看意愿"><option value="">请选择</option><option value="yes">愿意</option><option value="no">不愿意</option></select></label>
@@ -19,6 +19,7 @@ function creativeQuestions(openings) {
 <video controls playsinline preload="metadata" data-full-clip aria-label="完整视频 ${slot}"></video>
 <fieldset disabled data-recall><legend>你记得它展示了哪些卖点？</legend>
 <textarea name="${slot}_recall" rows="2" maxlength="300" required aria-label="视频 ${slot} 卖点复述" placeholder="请用自己的话回答。想不起来可填写「不记得」。"></textarea>
+${study ? `<textarea name="${slot}_story" rows="2" maxlength="300" required aria-label="视频 ${slot} 故事复述" placeholder="片中发生了什么？请用一句话说清楚。"></textarea>` : ''}
 <button type="button" data-next>${index ? '确认复述并评分' : '确认复述并看视频 B'}</button></fieldset>
 </div></section>`).join('');
 }
@@ -44,9 +45,9 @@ export function renderOfflineReviewSet(reviews) {
 </head>
 <body><main>
 <section class="intro"><span class="eyebrow">${brandName}测评</span><h1>${title}</h1><p>${instruction}</p>${submitUrl ? '' : `<small>${multiple ? `共 ${reviews.length} 组。每组单独评价，全部完成后只需回传一个评分文件。` : '完成后回传下载的评分文件。'}</small>`}</section>
-${reviews.map(({ id, product, reference, clips, openings }, group) => `<form ${group === 0 ? 'id="blind-review"' : ''} class="review-form" data-token="${escape(id)}"${group ? ' hidden' : ''}>
+${reviews.map(({ id, product, reference, clips, openings, openingSeconds, study }, group) => `<form ${group === 0 ? 'id="blind-review"' : ''} class="review-form" data-token="${escape(id)}"${group ? ' hidden' : ''}>
 ${multiple ? `<p class="review-step" tabindex="-1">第 ${group + 1} / ${reviews.length} 组</p>` : ''}
-${openings ? creativeQuestions(openings) : ''}
+${openings ? creativeQuestions(openings, openingSeconds, study) : ''}
 <div data-ratings${openings ? ' hidden' : ''}>
 ${manual ? '' : `<section class="card reference"><img src="${escape(reference)}" alt="商品参考图"><div><h2>${escape(product.name)}</h2><ul>${product.facts.map((fact) => `<li>${escape(fact)}</li>`).join('')}</ul></div></section>`}
 <div class="pair">${clips.map((clip, index) => {
@@ -70,7 +71,7 @@ function collect(form) {
   const ratings = Object.fromEntries(['A', 'B'].map(slot => [slot, Object.fromEntries(metrics.map(key => [key, Number(data.get(slot + '_' + key))]))]));
   const receipt = { format: '${receiptFormat}', token: form.dataset.token, ratings, preference: data.get('preference'), note: data.get('note').trim() };
   if (form.querySelector('[data-creative-step]')) {
-    receipt.creative = Object.fromEntries(['A', 'B'].map(slot => [slot, { continueWatching: data.get(slot + '_continue'), recall: data.get(slot + '_recall').trim() }]));
+    receipt.creative = Object.fromEntries(['A', 'B'].map(slot => [slot, { continueWatching: data.get(slot + '_continue'), recall: data.get(slot + '_recall').trim(), story: data.get(slot + '_story')?.trim() }]));
   }
   return receipt;
 }
@@ -84,7 +85,7 @@ forms.forEach((form, index) => {
     const full = step.querySelector('[data-full]');
     const clip = step.querySelector('[data-full-clip]');
     const recall = step.querySelector('[data-recall]');
-    const answer = recall.querySelector('textarea');
+    const answers = [...recall.querySelectorAll("textarea")];
     opening.addEventListener('ended', () => { intent.disabled = false; });
     clip.addEventListener('ended', () => { recall.disabled = false; });
     step.querySelector('[data-unlock]').addEventListener('click', () => {
@@ -96,15 +97,17 @@ forms.forEach((form, index) => {
       clip.focus();
     });
     step.querySelector('[data-next]').addEventListener('click', () => {
-      answer.setCustomValidity(answer.value.trim() ? '' : '请填写复述，或填写「不记得」。');
-      if (!answer.reportValidity()) return;
+      for (const answer of answers) {
+        answer.setCustomValidity(answer.value.trim() ? '' : '请填写复述，或填写「不记得」。');
+        if (!answer.reportValidity()) return;
+      }
       step.hidden = true;
       if (steps[i + 1]) { steps[i + 1].hidden = false; steps[i + 1].querySelector('video').focus(); return; }
       for (const video of ratingClips) video.src = video.dataset.src;
       ratings.hidden = false;
       ratings.querySelector('video').focus();
     });
-    answer.addEventListener('input', () => answer.setCustomValidity(''));
+    for (const answer of answers) answer.addEventListener('input', () => answer.setCustomValidity(''));
   });
   form.querySelector('[data-back]')?.addEventListener('click', () => showStep(index - 1));
   form.addEventListener('submit', async (event) => {

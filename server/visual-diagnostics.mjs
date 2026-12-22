@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import ffmpeg from 'ffmpeg-static';
 import sharp from 'sharp';
+import { trackSubject } from './shot-tracking.mjs';
 
 const run = promisify(execFile);
 const sampleFps = 8;
@@ -14,7 +15,7 @@ const side = 224;
 const mean = [0.485, 0.456, 0.406];
 const deviation = [0.229, 0.224, 0.225];
 
-export const diagnosticsVersion = 'dinov2-frame-difference-v1';
+export const diagnosticsVersion = 'dinov2-frame-difference-track-v4';
 const modelSessions = new Map();
 
 function encoder(modelPath) {
@@ -71,7 +72,7 @@ function checkedBox(box) {
     && x + width <= 1000 && y + height <= 1000 ? { x, y, width, height } : null;
 }
 
-export async function measureVideoSignals({ videoPath, referencePath, modelPath, directory, locateProduct }) {
+export async function measureVideoSignals({ videoPath, referencePath, modelPath, directory, locateProduct, tracker, goal }) {
   const rawFile = path.join(directory, 'video.rgb');
   const args = [
     '-hide_banner', '-nostats', '-y', '-i', videoPath, '-t', String(maxSeconds),
@@ -117,6 +118,7 @@ export async function measureVideoSignals({ videoPath, referencePath, modelPath,
     const box = checkedBox(referenceBox);
     const template = box && await productFeature(session, normalizedReference, box);
     if (!template || !Array.isArray(samples) || samples.length !== points.length) throw new Error('商品位置未能可靠定位。');
+    let shotAnchor;
     for (const [index, point] of points.entries()) {
       const sample = samples[index];
       const productBox = checkedBox(sample?.box);
@@ -126,11 +128,17 @@ export async function measureVideoSignals({ videoPath, referencePath, modelPath,
         if (vector) {
           point.presence = 'visible';
           point.similarity = cosine(template, vector);
+          shotAnchor ??= vector;
+          point.shotSimilarity = cosine(shotAnchor, vector);
         }
       }
     }
     const appearance = points.some((point) => point.presence !== 'uncertain') ? 'ready' : 'unclear';
-    return { version: diagnosticsVersion, duration, points, appearance };
+    const track = tracker?.python && await trackSubject({
+      config: tracker, directory, raw: rawFile, side: frameSide, fps: sampleFps, indices,
+      samples: points.map((_, index) => ({ ...samples[index], box: checkedBox(samples[index]?.box) })), points, goal,
+    });
+    return { version: diagnosticsVersion, duration, points, appearance, ...(track && { track }) };
   } catch (error) {
     console.warn('商品相似度暂不可用', String(error.message).slice(0, 240));
     return { version: diagnosticsVersion, duration, points, appearance: 'unavailable' };

@@ -12,3 +12,23 @@ export function shotReferenceFrames(job, shotId) {
     ));
   });
 }
+
+export function continuityChecks(selectedShots, attempts) {
+  return selectedShots.slice(1).flatMap((selected, index) => {
+    const previous = selectedShots[index];
+    const take = attempts.find((attempt) => attempt.number === selected.attemptNumber);
+    const anchor = take?.continuity;
+    if (!anchor?.sourceVideoUrl || !anchor.usedForGeneration || anchor.shotId !== previous.shotId
+        || anchor.sourceVideoUrl === previous.videoUrl) return [];
+    return [{ shotId: selected.shotId, previousShotId: previous.shotId }];
+  });
+}
+
+// A matched cut may inherit the actual end state. Never propagate a rejected frame.
+// Explicit guides and changes of setting take precedence over automatic references.
+export function previousFrameUse({ explicitStart, independentScene, matchCamera, appearance, review, audited }) {
+  if (explicitStart || independentScene) return 'review-only';
+  if (!matchCamera) return appearance && (!audited || review?.approved) ? 'appearance' : 'review-only';
+  if (!audited) return 'reference';
+  return review?.approved && review.endingCheck?.state === 'intact' && review.frames?.length ? 'start' : 'review-only';
+}

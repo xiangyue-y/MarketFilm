@@ -1,3 +1,4 @@
+import { checkSequence } from '../protocol/direction.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import Ajv from 'ajv/dist/2020.js';
@@ -21,14 +22,14 @@ for (const duration of [7, 8, 15]) {
     method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ product, duration, strategy: 'daily' }),
   });
-  assert.equal(response.status, 200, `${duration}s plan should succeed`);
   const result = await response.json();
+  assert.equal(response.status, 200, `${duration}s plan should succeed: ${result.error || ''}`);
   assert.equal(result.source, 'gpt', result.reason || 'planning must use GPT');
   assert.equal(result.model, status.planner.model);
-  assert.deepEqual(result.visualFallbackShots, [], 'GPT must supply every dynamic shot prompt');
+  assert.deepEqual(result.visualFallbackShots ?? [], [], 'GPT must supply every dynamic shot prompt');
   assert.ok(validate(result.storyboard), 'plan must conform to the storyboard schema');
   const brandStory = Boolean(result.storyboard.campaign.story_turn);
-  const threeShotFilm = duration === 15 && status.videoModel === 'MiniMax H3 Ref2VA';
+  const directedFilm = duration === 15 && status.videoModel === 'MiniMax H3 Ref2VA';
   assert.ok(result.storyboard.shots.every((shot) => typeof shot.voiceover === 'string' && (brandStory || shot.voiceover.trim())), 'each planned shot should include an editable voiceover field');
   if (duration !== 7 && status.videoModel === 'MiniMax H3 Ref2VA') {
     assert.ok(brandStory, 'the H3 plan should describe a visible story turn');
@@ -37,7 +38,13 @@ for (const duration of [7, 8, 15]) {
   }
   assert.equal(result.storyboard.shots.at(-1).end_seconds, duration);
   const wanShots = result.storyboard.shots.filter((shot) => shot.kind === 'wan');
-  assert.equal(wanShots.length, duration === 7 ? 1 : threeShotFilm ? 3 : 2, `${duration}s plan should contain the expected number of generated clips`);
+  if (directedFilm) {
+    assert.ok(result.storyboard.campaign.direction, '15s H3 uses the director plan');
+    assert.doesNotThrow(() => checkSequence(result.storyboard));
+    assert.ok(wanShots.every(shot => result.directorPlan?.[shot.id]?.visualPrompt === shot.visual_prompt));
+  } else {
+    assert.equal(wanShots.length, duration === 7 ? 1 : 2, `${duration}s plan should contain the expected number of generated clips`);
+  }
   if (duration === 8) {
     assert.deepEqual(result.storyboard.shots.map(({ id, start_seconds, end_seconds, kind }) => [id, start_seconds, end_seconds, kind]), [
       ['hero', 0, 4, 'wan'], ['detail', 4, 6, 'wan'], ['cta', 6, 8, 'text'],
@@ -52,13 +59,9 @@ for (const duration of [7, 8, 15]) {
     assert.equal(rejected.status, 400, 'scene generation and a still reference cannot both apply to one shot');
   }
   if (duration === 15) {
-    assert.deepEqual(result.storyboard.shots.map((shot) => shot.id), ['hook', 'hero', 'detail', 'cta']);
+    if (!directedFilm) assert.deepEqual(result.storyboard.shots.map((shot) => shot.id), ['hook', 'hero', 'detail', 'cta']);
     assert.equal(new Set(wanShots.map((shot) => shot.visual_prompt)).size, wanShots.length);
     assert.ok(wanShots.slice(1).every((shot, index) => shot.start_seconds === wanShots[index].end_seconds));
-    if (threeShotFilm) {
-      assert.deepEqual(result.storyboard.shots.map((shot) => [shot.kind, shot.end_seconds]), [['wan', 5], ['wan', 10], ['wan', 13], ['text', 15]]);
-      assert.ok(['match', 'cut'].includes(wanShots[1].camera_transition));
-    }
   }
 }
 
