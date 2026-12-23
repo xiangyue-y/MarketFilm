@@ -10,7 +10,7 @@ import GenerationDesk from './GenerationDesk.jsx';
 import { applyCaptionEdits, endCardPlacements, finishOutputKey, finishVersionKey, resolveSoundtrack, sceneSoundCutPoints, soundtrackOptions, transitionOptions } from '../protocol/ad-finish.mjs';
 import { adoptedFilmRepairs } from '../protocol/film-frame.mjs';
 import { useRef, useState } from 'react';
-import { Activity, ArrowDownToLine, ArrowLeft, ArrowRight, AudioLines, Check, ChevronRight, CircleAlert, Clapperboard, GitCompareArrows, LoaderCircle, RefreshCw, ScanEye, X } from 'lucide-react';
+import { Activity, ArrowDownToLine, ArrowLeft, AudioLines, Check, ChevronRight, CircleAlert, Clapperboard, GitCompareArrows, LoaderCircle, RefreshCw, ScanEye, X } from 'lucide-react';
 import FinishTimeline from './FinishTimeline.jsx';
 import GlassButton from './GlassButton.jsx';
 import { GlassRail } from './GlassRail.jsx';
